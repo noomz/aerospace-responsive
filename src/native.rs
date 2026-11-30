@@ -388,6 +388,8 @@ impl<A> Guarded<A> {
     }
 }
 
+/// Tests only: in the daemon every call must go through the guard (V63).
+#[cfg(test)]
 impl<A> std::ops::Deref for Guarded<A> {
     type Target = A;
     fn deref(&self) -> &A {
@@ -395,6 +397,7 @@ impl<A> std::ops::Deref for Guarded<A> {
     }
 }
 
+#[cfg(test)]
 impl<A> std::ops::DerefMut for Guarded<A> {
     fn deref_mut(&mut self) -> &mut A {
         &mut self.inner
