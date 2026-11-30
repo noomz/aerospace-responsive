@@ -970,7 +970,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         });
         let due: Vec<template::Template> = due.cloned().collect();
         for t in &due {
-            if self.aero.guard.synced.owned.contains_key(&t.workspace) {
+            if self.aero.guard.owns(t) {
                 self.follow_record(t, &details);
             } else {
                 let _ = self.rebuild(t, &details, "window arrived");
@@ -995,7 +995,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
     /// not wait for an unrelated trigger. Observe logs, records in-process (V49). Ok = the
     /// commands that ran (none: no tiled window); Err = why it did not finish.
     fn rebuild(&mut self, t: &template::Template, details: &[WinInfo], why: &str) -> Result<Vec<Cmd>, String> {
-        let owned = self.aero.guard.synced.owned.contains_key(&t.workspace);
+        let owned = self.aero.guard.owns(t);
         let b = pass::Rebuild::of(t, details, &self.persisted.template_records, owned);
         let cmds = b.cmds.clone();
         let result = if self.observe {
@@ -1419,7 +1419,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         }
         let t = d.template.clone();
         let details = self.aero.window_details().map_err(fmt_err)?;
-        let owned = self.aero.guard.synced.owned.contains_key(&ws);
+        let owned = self.aero.guard.owns(&t);
         let planned = pass::Rebuild::of(&t, &details, &self.persisted.template_records, owned).cmds;
         // No tiled window: nothing to build, and the record stays (V41: an empty workspace keeps it).
         let cmds = if dry_run || planned.is_empty() || self.observe {
@@ -2913,6 +2913,43 @@ mod tests {
         assert!(!st.text.contains("tree still differs after rebuild"), "{}", st.text);
         assert_eq!(st.exit, 0, "{}", st.text);
         assert!(!w.persisted.template_records["C"].stuck, "V61 c: drift is AeroSpace's business now");
+    }
+
+    /// `native_built`, then a reload turns C's root to `v`; the debounced sync has not run, so
+    /// AeroSpace still holds the `h` template.
+    fn native_reloaded_to_v() -> (TestWorker, tempfile::TempDir) {
+        let (mut w, d) = native_built();
+        std::fs::write(d.path().join("cfg.toml"), format!("{EXAMPLE}{}", tpl_any().replace("root = \"h\"", "root = \"v\""))).unwrap();
+        assert_eq!(ask(&mut w, Request::Reload).exit, 0);
+        assert!(w.aero.log.is_empty(), "the sync waits for the armed pass");
+        (w, d)
+    }
+
+    fn root_axis(t: &Tree) -> Option<Axis> {
+        match t {
+            Tree::Split(a, _) => Some(*a),
+            Tree::Win(_) => None,
+        }
+    }
+
+    #[test]
+    fn v60_arrange_after_a_reload_does_not_apply_the_template_aerospace_still_holds() {
+        let (mut w, _d) = native_reloaded_to_v();
+        let r = arrange(&mut w, Some("C"), false);
+        assert_eq!(r.exit, 0, "{}", r.text);
+        assert!(!w.aero.log.contains(&Cmd::ApplyTemplate { ws: "C".into() }), "the stale h template: {:?}", w.aero.log);
+        assert_eq!((w.aero.guard.tripped, w.aero.guard.owned().contains("C")), (0, false), "not owned until the sync: the legacy recipe runs");
+        assert_eq!(root_axis(&w.aero.tree("C")), Some(Axis::V), "the template as configured now");
+    }
+
+    #[test]
+    fn v60_an_arrival_after_a_reload_rebuilds_instead_of_recording_the_stale_projection() {
+        let (mut w, _d) = native_reloaded_to_v();
+        w.aero.add_window("C", 49, "msgr", "Messenger", false);
+        w.handle(moved(49, "C", None, "msgr"));
+        w.queue_drained();
+        assert!(!w.aero.log.is_empty() && w.aero.guard.tripped == 0, "{:?}", w.aero.log);
+        assert_eq!(root_axis(&w.aero.tree("C")), Some(Axis::V), "rebuilt to the new template, not AeroSpace's h projection");
     }
 
     #[test]

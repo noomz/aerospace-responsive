@@ -287,12 +287,18 @@ pub enum Native {
     },
 }
 
+/// V60: what AeroSpace holds for an owned workspace, as the last sync left it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owned {
+    pub generation: u64,
+    pub template: Exported,
+}
+
 /// What one sync left (V59, V60).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Synced {
     pub support: Native,
-    /// Owned workspace → the generation AeroSpace holds its template at.
-    pub owned: BTreeMap<String, u64>,
+    pub owned: BTreeMap<String, Owned>,
     /// Workspace → AeroSpace's stderr, for pushes refused twice.
     pub refused: BTreeMap<String, String>,
 }
@@ -329,6 +335,21 @@ impl Guard {
 
     pub fn owned(&self) -> std::collections::BTreeSet<String> {
         self.synced.owned.keys().cloned().collect()
+    }
+
+    /// V60: AeroSpace holds `t` as it exports now. An owned entry for another template (a reload
+    /// or a profile lock before the next sync) is dropped, so the legacy path and the tripwire
+    /// treat the workspace as not owned until that sync.
+    pub fn owns(&mut self, t: &Template) -> bool {
+        match self.synced.owned.get(&t.workspace) {
+            None => false,
+            Some(o) if export(t).as_ref() == Ok(&o.template) => true,
+            Some(_) => {
+                crate::log!("workspace template: {} changed since AeroSpace took it; legacy path until the next sync", t.workspace);
+                self.disown(&t.workspace);
+                false
+            }
+        }
     }
 
     /// V61: owned, and its template applies on the monitor the workspace is on now.
@@ -372,9 +393,9 @@ impl Guard {
             Native::Unknown => "unknown".into(),
             Native::Present { .. } => match (export(t), self.synced.owned.get(&t.workspace)) {
                 (Err(why), _) => format!("not exported: {why}"),
-                (Ok(_), Some(generation)) => format!("owned (generation {generation})"),
-                (Ok(_), None) if pinned.contains(&t.workspace) => "not owned: pinned".into(),
-                (Ok(_), None) => self
+                (Ok(e), Some(o)) if e == o.template => format!("owned (generation {})", o.generation),
+                (Ok(_), _) if pinned.contains(&t.workspace) => "not owned: pinned".into(),
+                (Ok(_), _) => self
                     .synced
                     .refused
                     .get(&t.workspace)

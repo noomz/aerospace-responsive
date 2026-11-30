@@ -383,7 +383,7 @@ pub fn sync(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, executed: 
     let mut synced = Synced { support: Native::Present { instance: listing.server_instance.clone() }, ..Synced::default() };
     for ws in wanted.keys() {
         let held = listing.workspaces.iter().find(|s| &s.workspace == ws).map(|s| s.generation);
-        synced.owned.insert(ws.clone(), held.unwrap_or_default());
+        synced.owned.insert(ws.clone(), native::Owned { generation: held.unwrap_or_default(), template: wanted[ws].clone() });
     }
     fn push(aero: &mut dyn Aero, pushes: Vec<native::Push>, synced: &mut Synced, executed: &mut Vec<Executed>) {
         for p in pushes {
@@ -394,8 +394,8 @@ pub fn sync(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, executed: 
             match result {
                 Ok(()) => {
                     synced.refused.remove(&ws);
-                    if let Some(g) = synced.owned.get_mut(&ws) {
-                        *g = generation;
+                    if let Some(o) = synced.owned.get_mut(&ws) {
+                        o.generation = generation;
                     }
                 }
                 Err(e) => {
@@ -413,9 +413,9 @@ pub fn sync(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, executed: 
             // Refused, yet AeroSpace now holds what is wanted there (another writer got there first).
             for s in fresh.workspaces.iter().filter(|s| !retry.iter().any(|p| p.ws == s.workspace)) {
                 if synced.refused.remove(&s.workspace).is_some()
-                    && let Some(g) = synced.owned.get_mut(&s.workspace)
+                    && let Some(o) = synced.owned.get_mut(&s.workspace)
                 {
-                    *g = s.generation;
+                    o.generation = s.generation;
                 }
             }
             push(aero, retry, &mut synced, executed);
@@ -1405,7 +1405,7 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         let mut disk = Disk::default();
         ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
         assert_eq!(f.log.iter().filter(|c| matches!(c, Cmd::PushTemplate { .. })).count(), 1, "stale, and nothing left to retry: {:?}", f.log);
-        assert_eq!((f.guard.synced.owned.get("C"), f.guard.synced.refused.get("C")), (Some(&5), None), "owned at the generation AeroSpace holds");
+        assert_eq!((f.guard.synced.owned.get("C").map(|o| o.generation), f.guard.synced.refused.get("C")), (Some(5), None), "owned at the generation AeroSpace holds");
         assert!(tree_cmds_on_c(&f.log).is_empty() && applies(&f.log) == 1, "one writer: {:?}", f.log);
     }
 

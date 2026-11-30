@@ -573,7 +573,10 @@ other AeroSpace build nothing changes.
   stored template → no push. Otherwise generation = stored + 1 (0 when none). The pass's triggers already cover
   startup, profile change and lock, dock, config reload, unpin and server restart (#14). `pin` syncs at once.
 - V60 Owned = wanted non-null and AeroSpace's stored root and monitor equal it after sync, on the current instance.
-  Kept in memory only. A rejected push re-reads the probe once and retries with the fresh instance and generation; a
+  Kept in memory only. Amended 2026-11-30 (review): the owned entry carries the template AeroSpace holds. The arrival
+  drain and `arrange` compare it with the template's export now. A different one (a reload or a profile lock before
+  the next sync) drops the entry, so that workspace takes the legacy path, and the tripwire lets it, until the
+  sync. Explain says `not owned: not synced yet` then. A rejected push re-reads the probe once and retries with the fresh instance and generation; a
   second rejection leaves the workspace not owned (legacy path) and warns `template C: AeroSpace refused it: <stderr>`.
 - V61 Owned writers. For an owned workspace whose template applies (V42): (a) the queue drain (V40 b) refreshes the
   record from the read it already makes and sends no command; (b) a pass whose record is pending (V41) sends one
