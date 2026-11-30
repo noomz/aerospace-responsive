@@ -571,7 +571,9 @@ other AeroSpace build nothing changes.
   effective template that exports (C29) and is not pinned, with `root` + `monitor`; plus a `null` root for each
   workspace AeroSpace stores a non-null root for that is not wanted (template removed, pinned, not exported). Equal
   stored template → no push. Otherwise generation = stored + 1 (0 when none). The pass's triggers already cover
-  startup, profile change and lock, dock, config reload, unpin and server restart (#14). `pin` syncs at once.
+  startup, profile change and lock, dock, config reload, unpin and server restart (#14). The pass's abort flag (V44)
+  is checked before each push and before the retry, as the rebuild step checks it: a push can reproject at once
+  (amended 2026-11-30, review). `pin` syncs at once.
 - V60 Owned = wanted non-null and AeroSpace's stored root and monitor equal it after sync, on the current instance.
   Kept in memory only. Amended 2026-11-30 (review): the owned entry carries the template AeroSpace holds. The arrival
   drain and `arrange` compare it with the template's export now. A different one (a reload or a profile lock before

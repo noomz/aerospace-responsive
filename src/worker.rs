@@ -708,7 +708,8 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         let r = rules::resolve(&self.config, &ds, self.persisted.lock.as_deref());
         let wanted = native::wanted(r.templates.iter().map(|d| &d.template), &self.persisted.pinned_names());
         let mut executed = vec![];
-        let synced = pass::sync(&mut self.aero, &wanted, &mut executed);
+        // A pin is the user's, not a pass's: a display change does not stop its clear.
+        let synced = pass::sync(&mut self.aero, &wanted, &std::sync::atomic::AtomicBool::new(false), &mut executed);
         for e in &executed {
             match &e.error {
                 None => crate::log!("  {}  ({} ms)", e.cmd, e.ms),

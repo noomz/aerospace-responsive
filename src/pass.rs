@@ -372,7 +372,8 @@ pub fn run_apply(aero: &mut dyn Aero, b: Rebuild, records: &mut TemplateRecords,
 /// V59, V60: one probe and the pushes `plan_sync` asks for. After a refusal, one fresh probe:
 /// ownership and the pushes are planned again from it (a new server instance holds nothing the
 /// old one did), and sent once. Owned = held as wanted by the last listing read, or pushed since.
-pub fn sync(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, executed: &mut Vec<Executed>) -> Synced {
+/// `abort` (V44) stops it before any push and before the retry: a push reprojects at once.
+pub fn sync(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, abort: &AtomicBool, executed: &mut Vec<Executed>) -> Synced {
     let listing = match aero.templates() {
         Probe::Present(l) => l,
         Probe::Absent => return Synced { support: Native::Absent, ..Synced::default() },
@@ -381,9 +382,12 @@ pub fn sync(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, executed: 
             return Synced::default();
         }
     };
-    fn round(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, listing: &native::Listing, executed: &mut Vec<Executed>) -> Synced {
+    fn round(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, listing: &native::Listing, abort: &AtomicBool, executed: &mut Vec<Executed>) -> Synced {
         let mut synced = Synced { support: Native::Present { instance: listing.server_instance.clone() }, owned: native::held(wanted, listing), ..Synced::default() };
         for p in native::plan_sync(wanted, listing) {
+            if abort.load(Ordering::SeqCst) {
+                break;
+            }
             let (ws, generation) = (p.ws.clone(), p.payload.generation);
             let cmd = Cmd::from(p);
             let (result, ms) = timed(aero, &cmd);
@@ -400,13 +404,13 @@ pub fn sync(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, executed: 
         }
         synced
     }
-    let synced = round(aero, wanted, &listing, executed);
-    if synced.refused.is_empty() {
+    let synced = round(aero, wanted, &listing, abort, executed);
+    if synced.refused.is_empty() || abort.load(Ordering::SeqCst) {
         return synced;
     }
     // V60: the instance or a generation moved under us; read again and retry once.
     match aero.templates() {
-        Probe::Present(fresh) => round(aero, wanted, &fresh, executed),
+        Probe::Present(fresh) => round(aero, wanted, &fresh, abort, executed),
         _ => synced,
     }
 }
@@ -486,7 +490,7 @@ pub fn run_pass(
     let owned = match aero.guard().map(|g| g.synced.support.clone()) {
         Some(support) if support != Native::Absent => {
             let wanted = native::wanted(r.templates.iter().map(|d| &d.template), pinned);
-            let synced = sync(aero, &wanted, &mut rep.executed);
+            let synced = sync(aero, &wanted, abort, &mut rep.executed);
             let applies_on = r.templates.iter().map(|d| (d.template.workspace.clone(), d.monitors.clone())).collect();
             let g = aero.guard().expect("checked above");
             g.adopt(synced, applies_on);
@@ -494,6 +498,10 @@ pub fn run_pass(
         }
         _ => BTreeSet::new(),
     };
+    if abort.load(Ordering::SeqCst) {
+        rep.aborted = true;
+        return Ok(rep);
+    }
 
     // 3c. TEMPLATE REBUILD (V40 a, d, V41, V42): after converge, so the tiled set is final.
     if let Some(m) = mem.as_mut() {
@@ -1404,6 +1412,18 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         assert_eq!(f.native.as_ref().unwrap().instance, "S2");
         assert_eq!(f.guard.owned(), held, "owned = what the new server holds: {:?}", f.log);
         assert_eq!(held, BTreeSet::from(["C".to_string(), "D".to_string()]), "S2 got both: {:?}", f.log);
+    }
+
+    #[test]
+    fn v44_an_abort_stops_the_sync_before_the_next_push_and_before_the_retry() {
+        let abort = AtomicBool::new(false);
+        let mut fake = tpl_fake(2).with_native("S1");
+        fake.replace_on_push = Some(crate::testutil::FakeNative { instance: "S2".into(), store: Default::default() });
+        let mut f = native::Guarded::new(Trip { f: fake, on: |c| matches!(c, Cmd::PushTemplate { .. }), trap: Trap::Abort, abort: Some(&abort) });
+        let rep = tpass(&mut f, &tpl_cfg(D_TPL), &mut Disk::default(), &[], &abort).unwrap();
+        let pushes: Vec<&Cmd> = f.f.log.iter().filter(|c| matches!(c, Cmd::PushTemplate { .. })).collect();
+        assert_eq!(pushes.len(), 1, "the display changed during the first push: no D, no retry: {pushes:?}");
+        assert!(rep.aborted && f.guard.owned().is_empty(), "{rep:?}");
     }
 
     #[test]
