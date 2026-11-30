@@ -587,7 +587,8 @@ other AeroSpace build nothing changes.
   the next sync) drops the entry, so that workspace takes the legacy path, and the tripwire lets it, until the
   sync. Explain says `not owned: not synced yet` then. A rejected push re-reads the probe once and retries with the fresh instance and generation. That retry plans
   ownership and every push again from the fresh listing, not only the refused ones: a new server instance holds
-  nothing the old one did (amended 2026-11-30, review); a
+  nothing the old one did (amended 2026-11-30, review). A retry probe that does not answer leaves support `Unknown`
+  and nothing owned, not the ownership the first listing gave (amended 2026-11-30, review); a
   second rejection leaves the workspace not owned (legacy path) and warns `template C: AeroSpace refused it: <stderr>`.
 - V61 Owned writers. For an owned workspace whose template applies (V42): (a) the queue drain (V40 b) refreshes the
   record from the read it already makes and sends no command, except while a full pass is armed: then the drain

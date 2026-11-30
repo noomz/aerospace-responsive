@@ -417,7 +417,12 @@ pub fn sync(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, abort: &At
     // V60: the instance or a generation moved under us; read again and retry once.
     match aero.templates() {
         Probe::Present(fresh) => round(aero, wanted, &fresh, abort, executed),
-        _ => synced,
+        // Nothing is owned without a confirmed instance: the first listing may be a server's that is gone.
+        Probe::Absent => Synced { support: Native::Absent, ..Synced::default() },
+        Probe::Unknown(e) => {
+            crate::log!("workspace template: AeroSpace's template store did not answer the retry; legacy path this pass: {e}");
+            Synced::default()
+        }
     }
 }
 
@@ -1263,6 +1268,8 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         Abort,
         /// Answers ok without running it: AeroSpace takes the command and leaves the tree as is.
         Swallow,
+        /// Refuses it, and AeroSpace's template store stops answering right after.
+        Down,
     }
 
     /// FakeAero that fails, or raises the abort flag, on the commands `on` picks.
@@ -1294,6 +1301,10 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
                     Trap::Fail => return Err("Invalid window-id".into()),
                     Trap::Abort => self.abort.unwrap().store(true, Ordering::SeqCst),
                     Trap::Swallow => return Ok(()),
+                    Trap::Down => {
+                        self.f.fail_templates = true;
+                        return Err("Stale template generation".into());
+                    }
                 }
             }
             self.f.run(cmd)
@@ -1426,6 +1437,17 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         assert_eq!(f.native.as_ref().unwrap().instance, "S2");
         assert_eq!(f.guard.owned(), held, "owned = what the new server holds: {:?}", f.log);
         assert_eq!(held, BTreeSet::from(["C".to_string(), "D".to_string()]), "S2 got both: {:?}", f.log);
+    }
+
+    #[test]
+    fn v60_a_refused_push_whose_retry_probe_fails_owns_nothing() {
+        let cfg = tpl_cfg(D_TPL);
+        let mut fake = c_held_then_restart(&cfg).inner;
+        fake.replace_on_push = None;
+        let mut f = native::Guarded::new(Trip { f: fake, on: |c| matches!(c, Cmd::PushTemplate { ws, .. } if ws == "D"), trap: Trap::Down, abort: None });
+        ok_pass(&mut f, &cfg, &mut Disk::default(), &[]);
+        assert_eq!((f.guard.owned(), &f.guard.synced.support), (BTreeSet::new(), &Native::Unknown), "C was held by a listing no probe confirmed: {:?}", f.f.log);
+        assert!(applies(&f.f.log) == 0 && template_cmds(&f.f.log) > 0, "legacy recipe on C: {:?}", f.f.log);
     }
 
     fn other_template() -> native::Exported {
