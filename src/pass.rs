@@ -1369,7 +1369,6 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
 
     // ---------- native workspace templates (T50) ----------
 
-    /// `tpl_fake` on a fork AeroSpace that holds templates, behind the guard.
     fn native_fake(monitor: u32) -> native::Guarded<FakeAero> {
         native::Guarded::new(tpl_fake(monitor).with_native("S1"))
     }

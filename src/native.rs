@@ -429,7 +429,6 @@ impl Guard {
     }
 }
 
-/// An `Aero` with the template store's `Guard` beside it.
 pub struct Guarded<A> {
     pub inner: A,
     pub guard: Guard,
