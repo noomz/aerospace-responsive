@@ -6,6 +6,7 @@ use crate::config::{Axis, Kind, Node, Pred, Slot};
 use crate::template::{self, Template, Tree};
 use crate::world::WinInfo;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// A template split as AeroSpace stores it (`TemplateSplit` in the fork). Its children alternate
@@ -162,6 +163,71 @@ mod tagged {
             Some(TemplateNode::Slot { .. }) => Err(D::Error::custom("a template root is a split")),
         }
     }
+}
+
+/// One push a sync sends (I.nat.push).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Push {
+    pub ws: String,
+    pub payload: Payload,
+}
+
+impl From<Push> for crate::aero::Cmd {
+    fn from(p: Push) -> Self {
+        crate::aero::Cmd::PushTemplate {
+            ws: p.ws,
+            payload: p.payload,
+        }
+    }
+}
+
+/// V59: what the daemon wants AeroSpace to hold. Every template that exports (C29) and whose
+/// workspace is not pinned (V46).
+pub fn wanted<'a>(
+    templates: impl IntoIterator<Item = &'a Template>,
+    pinned: &std::collections::BTreeSet<String>,
+) -> BTreeMap<String, Exported> {
+    templates
+        .into_iter()
+        .filter(|t| !pinned.contains(&t.workspace))
+        .filter_map(|t| Some((t.workspace.clone(), export(t).ok()?)))
+        .collect()
+}
+
+/// V59, desired vs stored: a push per wanted template AeroSpace does not hold as is, and a
+/// null root per template it holds that is not wanted. Generation = stored + 1, or 0 when
+/// AeroSpace never held one there.
+pub fn plan_sync(wanted: &BTreeMap<String, Exported>, stored: &Listing) -> Vec<Push> {
+    let held = |ws: &str| stored.workspaces.iter().find(|s| s.workspace == ws);
+    let push = |ws: &str, monitor: Monitor, root: Option<TemplateSplit>| {
+        let generation = held(ws).map_or(0, |s| s.generation + 1);
+        Push {
+            ws: ws.into(),
+            payload: Payload {
+                version: VERSION,
+                server_instance: stored.server_instance.clone(),
+                generation,
+                monitor,
+                root,
+            },
+        }
+    };
+    let mut out: Vec<Push> = wanted
+        .iter()
+        .filter(|(ws, e)| {
+            !held(ws)
+                .is_some_and(|s| s.monitor == Some(e.monitor) && s.root.as_ref() == Some(&e.root))
+        })
+        .map(|(ws, e)| push(ws, e.monitor, Some(e.root.clone())))
+        .collect();
+    out.extend(
+        stored
+            .workspaces
+            .iter()
+            .filter(|s| s.root.is_some() && !wanted.contains_key(&s.workspace))
+            .map(|s| push(&s.workspace, Monitor::Any, None)),
+    );
+    out
 }
 
 /// What AeroSpace answered to the probe.
@@ -381,6 +447,153 @@ mod tests {
                 .unwrap()
                 .ends_with(r#""root":null}"#),
             "a clear sends root null"
+        );
+    }
+
+    fn tpl(toml_when: &str, tree: &str) -> Template {
+        one(&format!(
+            "[[workspace-template]]\nworkspaces = [\"C\"]\n{toml_when}root = \"h\"\ntree = {tree}\n"
+        ))
+    }
+
+    #[test]
+    fn c29_export_names_why_a_template_stays_on_the_legacy_path() {
+        let plain = r#"[{ app = "a" }]"#;
+        assert_eq!(
+            export(&tpl("", r#"[{ app = "a", title = "x" }]"#)),
+            Err(NotExported::TitleSlot)
+        );
+        assert_eq!(
+            export(&tpl("", r#"[[{ app = "a" }, { app = "b", title = "x" }]]"#))
+                .unwrap_err()
+                .to_string(),
+            "title slot"
+        );
+        assert_eq!(
+            export(&tpl("when = { external = true }\n", plain))
+                .unwrap_err()
+                .to_string(),
+            "when external"
+        );
+        assert_eq!(
+            export(&tpl("when = { builtin = true, portrait = false }\n", plain))
+                .unwrap_err()
+                .to_string(),
+            "when builtin !portrait"
+        );
+        assert_eq!(
+            export(&tpl("when = { builtin = false }\n", plain))
+                .unwrap_err()
+                .to_string(),
+            "when !builtin"
+        );
+        assert_eq!(export(&tpl("", plain)).unwrap().monitor, Monitor::Any);
+        assert_eq!(
+            export(&tpl("when = { portrait = true }\n", plain))
+                .unwrap()
+                .monitor,
+            Monitor::Portrait
+        );
+    }
+
+    fn listing(entries: &[(&str, u64, Option<&Exported>)]) -> Listing {
+        let workspaces = entries
+            .iter()
+            .map(|(ws, generation, e)| Stored {
+                workspace: ws.to_string(),
+                generation: *generation,
+                monitor: e.map(|e| e.monitor),
+                root: e.map(|e| e.root.clone()),
+                last_result: None,
+            })
+            .collect();
+        Listing {
+            server_instance: "S1".into(),
+            workspaces,
+        }
+    }
+
+    fn c() -> Exported {
+        export(&tpl(
+            "when = { builtin = true }\n",
+            r#"[{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]"#,
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn v59_plan_sync_pushes_only_what_aerospace_does_not_hold() {
+        let want = BTreeMap::from([("C".to_string(), c())]);
+        assert_eq!(
+            plan_sync(&want, &listing(&[("C", 4, Some(&c()))])),
+            [],
+            "equal stored template: no push"
+        );
+        let first = plan_sync(&want, &listing(&[]));
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            (
+                first[0].ws.as_str(),
+                first[0].payload.generation,
+                first[0].payload.server_instance.as_str()
+            ),
+            ("C", 0, "S1")
+        );
+        assert_eq!(first[0].payload.root.as_ref(), Some(&c().root));
+        let other = Exported {
+            monitor: Monitor::Any,
+            ..c()
+        };
+        let changed = plan_sync(&want, &listing(&[("C", 4, Some(&other))]));
+        assert_eq!(
+            (changed[0].payload.generation, changed[0].payload.monitor),
+            (5, Monitor::BuiltIn),
+            "changed: stored + 1"
+        );
+        let cleared = plan_sync(&want, &listing(&[("C", 6, None)]));
+        assert_eq!(
+            cleared[0].payload.generation, 7,
+            "a cleared entry keeps its generation"
+        );
+    }
+
+    #[test]
+    fn v59_plan_sync_clears_what_is_no_longer_wanted() {
+        let none = BTreeMap::new();
+        let pushes = plan_sync(&none, &listing(&[("C", 2, Some(&c())), ("D", 3, None)]));
+        assert_eq!(pushes.len(), 1, "D is already clear: {pushes:?}");
+        assert_eq!(
+            (
+                pushes[0].ws.as_str(),
+                pushes[0].payload.generation,
+                pushes[0].payload.root.is_none()
+            ),
+            ("C", 3, true)
+        );
+        // Removed, pinned or not exported: none is in `wanted`.
+        let titled = tpl("", r#"[{ app = "a", title = "x" }]"#);
+        let pinned_c = Template {
+            workspace: "P".into(),
+            ..tpl("", r#"[{ app = "a" }]"#)
+        };
+        let w = wanted(
+            [&titled, &pinned_c],
+            &std::collections::BTreeSet::from(["P".to_string()]),
+        );
+        assert!(w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn v59_a_new_server_instance_starts_over_at_generation_zero() {
+        let want = BTreeMap::from([("C".to_string(), c())]);
+        let fresh = Listing {
+            server_instance: "S2".into(),
+            workspaces: vec![],
+        };
+        let p = &plan_sync(&want, &fresh)[0];
+        assert_eq!(
+            (p.payload.server_instance.as_str(), p.payload.generation),
+            ("S2", 0)
         );
     }
 
