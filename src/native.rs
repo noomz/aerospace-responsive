@@ -109,6 +109,89 @@ pub fn export(t: &Template) -> Result<Exported, NotExported> {
     })
 }
 
+/// The `set-workspace-template --stdin` payload's version this daemon writes.
+pub const VERSION: u32 = 1;
+
+/// One `set-workspace-template --stdin` line (I.nat.push). `root: None` clears the template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Payload {
+    pub version: u32,
+    pub server_instance: String,
+    pub generation: u64,
+    pub monitor: Monitor,
+    #[serde(with = "tagged")]
+    pub root: Option<TemplateSplit>,
+}
+
+/// `list-workspace-templates --json` (I.nat.probe).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Listing {
+    pub server_instance: String,
+    pub workspaces: Vec<Stored>,
+}
+
+/// One workspace AeroSpace holds, or held, a template for. A clear keeps the entry and its
+/// generation, with `monitor` and `root` null.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Stored {
+    pub workspace: String,
+    pub generation: u64,
+    pub monitor: Option<Monitor>,
+    #[serde(with = "tagged")]
+    pub root: Option<TemplateSplit>,
+    pub last_result: Option<String>,
+}
+
+/// A root split on the wire carries `"type": "split"` like every nested one.
+mod tagged {
+    use super::{TemplateNode, TemplateSplit};
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(root: &Option<TemplateSplit>, s: S) -> Result<S::Ok, S::Error> {
+        root.clone().map(TemplateNode::Split).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<TemplateSplit>, D::Error> {
+        match Option::<TemplateNode>::deserialize(d)? {
+            None => Ok(None),
+            Some(TemplateNode::Split(s)) => Ok(Some(s)),
+            Some(TemplateNode::Slot { .. }) => Err(D::Error::custom("a template root is a split")),
+        }
+    }
+}
+
+/// What AeroSpace answered to the probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    Present(Listing),
+    /// This AeroSpace build has no template store.
+    Absent,
+    /// Anything else: timeout, socket down, bad JSON. Says nothing about support.
+    Unknown(String),
+}
+
+/// The one answer that means no support (V58), as the stock CLI prints it.
+pub const UNRECOGNIZED: &str = "Unrecognized subcommand 'list-workspace-templates'";
+
+/// V58: `Absent` only on the exact unrecognized-subcommand stderr; any other failure is `Unknown`.
+pub fn classify(success: bool, stdout: &[u8], stderr: &str) -> Probe {
+    if !success {
+        return if stderr.trim() == UNRECOGNIZED {
+            Probe::Absent
+        } else {
+            Probe::Unknown(stderr.trim().to_string())
+        };
+    }
+    match serde_json::from_slice(stdout) {
+        Ok(listing) => Probe::Present(listing),
+        Err(e) => Probe::Unknown(format!("list-workspace-templates: unexpected output: {e}")),
+    }
+}
+
 /// The daemon's reading of an AeroSpace split: root axis and tree (I.tpl.cfg shape). Only what
 /// `export` writes reads back: tiles everywhere, each nested split across its parent.
 pub fn tree_of(root: &TemplateSplit) -> Result<(Axis, Vec<Node>), String> {
@@ -238,6 +321,67 @@ mod tests {
 
     fn one(toml: &str) -> Template {
         crate::template::effective(&parse(toml).unwrap().config, None).remove(0)
+    }
+
+    #[test]
+    fn v58_only_the_exact_unrecognized_subcommand_means_absent() {
+        assert_eq!(
+            classify(
+                false,
+                b"",
+                "Unrecognized subcommand 'list-workspace-templates'\n"
+            ),
+            Probe::Absent
+        );
+        for err in [
+            "Unrecognized subcommand 'list-workspaces'",
+            "Can't connect to AeroSpace server",
+            "",
+        ] {
+            assert!(
+                matches!(classify(false, b"", err), Probe::Unknown(_)),
+                "{err:?}"
+            );
+        }
+        assert!(matches!(classify(true, b"not json", ""), Probe::Unknown(_)));
+        let listing = br#"{"server-instance":"S1","workspaces":[{"generation":3,"last-result":null,"monitor":null,"root":null,"workspace":"C"}]}"#;
+        let Probe::Present(l) = classify(true, listing, "") else {
+            panic!("present")
+        };
+        assert_eq!(
+            (
+                l.server_instance.as_str(),
+                l.workspaces[0].generation,
+                l.workspaces[0].root.is_none()
+            ),
+            ("S1", 3, true)
+        );
+    }
+
+    #[test]
+    fn a_payload_matches_the_fork_documentation() {
+        let root = TemplateSplit {
+            orientation: Axis::H,
+            layout: Kind::Tiles,
+            children: vec![TemplateNode::Slot { app: "a".into() }],
+        };
+        let p = Payload {
+            version: VERSION,
+            server_instance: "S".into(),
+            generation: 3,
+            monitor: Monitor::Any,
+            root: Some(root),
+        };
+        assert_eq!(
+            serde_json::to_string(&p).unwrap(),
+            r#"{"version":1,"server-instance":"S","generation":3,"monitor":"any","root":{"type":"split","orientation":"h","layout":"tiles","children":[{"type":"slot","app-bundle-id":"a"}]}}"#
+        );
+        assert!(
+            serde_json::to_string(&Payload { root: None, ..p })
+                .unwrap()
+                .ends_with(r#""root":null}"#),
+            "a clear sends root null"
+        );
     }
 
     #[test]

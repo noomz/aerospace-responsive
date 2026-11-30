@@ -2457,6 +2457,9 @@ mod tests {
         fn window_details(&mut self) -> anyhow::Result<Vec<WinInfo>> {
             self.f.window_details()
         }
+        fn templates(&mut self) -> crate::native::Probe {
+            self.f.templates()
+        }
         fn run(&mut self, cmd: &Cmd) -> Result<(), String> {
             self.log.lock().unwrap().push(cmd.clone());
             if matches!(cmd, Cmd::Flatten { ws } if ws == "C")

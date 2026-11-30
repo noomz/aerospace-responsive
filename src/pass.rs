@@ -1154,6 +1154,9 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         fn window_details(&mut self) -> Result<Vec<crate::world::WinInfo>> {
             self.f.window_details()
         }
+        fn templates(&mut self) -> crate::native::Probe {
+            self.f.templates()
+        }
         fn run(&mut self, cmd: &Cmd) -> Result<(), String> {
             if (self.on)(cmd) {
                 match self.trap {
@@ -1183,6 +1186,9 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         }
         fn window_details(&mut self) -> Result<Vec<crate::world::WinInfo>> {
             self.0.window_details()
+        }
+        fn templates(&mut self) -> crate::native::Probe {
+            self.0.templates()
         }
         fn run(&mut self, cmd: &Cmd) -> Result<(), String> {
             match cmd {

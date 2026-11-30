@@ -67,6 +67,7 @@ use crate::template::Tree;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use crate::config::Axis;
+use crate::native::{Exported, Listing, Monitor, Payload, Probe, Stored};
 use crate::world::{AeroMonitor, Snapshot, WinInfo, WindowRow, WorkspaceRow};
 use std::collections::BTreeSet;
 
@@ -343,6 +344,22 @@ impl FakeSplit {
     }
 }
 
+/// The fork's template store (workspaceTemplates.swift), for one AeroSpace server run.
+#[derive(Debug, Clone, Default)]
+pub struct FakeNative {
+    pub instance: String,
+    pub store: std::collections::BTreeMap<String, FakeTemplate>,
+}
+
+/// `WorkspaceTemplateEntry`: `template: None` after a clear, which keeps the generation.
+#[derive(Debug, Clone)]
+pub struct FakeTemplate {
+    pub generation: u64,
+    pub template: Option<Exported>,
+    /// The tiled window ids the template last saw; it projects again only when they change.
+    pub membership: Option<BTreeSet<u32>>,
+}
+
 /// In-memory AeroSpace with the move semantics of MoveWorkspaceToMonitorCommand.swift:15-21
 /// (same-monitor no-op; target shows the moved workspace; source gets a stub).
 pub struct FakeAero {
@@ -363,6 +380,13 @@ pub struct FakeAero {
     pub subs: Vec<Arc<AtomicBool>>,
     /// Make `subscribe` fail to spawn.
     pub fail_subscribe: bool,
+    /// `Some` = a fork build that holds workspace templates; `None` = a stock build (V58 Absent).
+    pub native: Option<FakeNative>,
+    /// Make `list-workspace-templates` fail without saying anything about support (V58 Unknown).
+    pub fail_templates: bool,
+    /// Names of the built-in and portrait monitors, for a template's monitor condition.
+    builtin: BTreeSet<String>,
+    portrait: BTreeSet<String>,
 }
 
 impl FakeAero {
@@ -402,7 +426,121 @@ impl FakeAero {
             fail_windows: false,
             subs: vec![],
             fail_subscribe: false,
+            native: None,
+            fail_templates: false,
+            builtin: ds.iter().filter(|d| d.builtin()).map(|d| d.aero_name.clone()).collect(),
+            portrait: ds.iter().filter(|d| d.portrait()).map(|d| d.aero_name.clone()).collect(),
         }
+    }
+
+    /// A fork AeroSpace with an empty template store, server run `instance`.
+    pub fn with_native(mut self, instance: &str) -> Self {
+        self.native = Some(FakeNative { instance: instance.into(), store: Default::default() });
+        self
+    }
+
+    /// `TemplateMonitorCondition.isMet` for the monitor workspace `i` is on.
+    fn condition_met(&self, i: usize, m: Monitor) -> bool {
+        let name = self.monitors.iter().find(|x| x.id == self.ws[i].monitor).map(|x| x.name.as_str()).unwrap_or_default();
+        match m {
+            Monitor::Any => true,
+            Monitor::BuiltIn => self.builtin.contains(name),
+            Monitor::Portrait => self.portrait.contains(name),
+        }
+    }
+
+    /// Projects template `t` onto workspace `i` and commits the tree (`applyWorkspaceTemplate`).
+    fn project(&mut self, i: usize, t: &Exported) {
+        let mut wins: Vec<WinInfo> = self.ws[i]
+            .windows
+            .iter()
+            .filter(|w| !w.floating)
+            .map(|w| WinInfo { id: w.id, workspace: self.ws[i].name.clone(), app: w.app.clone(), app_name: String::new(), title: String::new(), layout: "h_tiles".into() })
+            .collect();
+        wins.sort_by_key(|w| w.id);
+        if wins.is_empty() {
+            return;
+        }
+        let tree = crate::native::project(&t.root, &wins).expect("the daemon pushes only what it can read back");
+        let Tree::Split(axis, _) = &tree else { unreachable!("a projection is a split") };
+        self.ws[i].root = *axis;
+        self.ws[i].accordion = false;
+        self.ws[i].tree = Some(FakeSplit::from_tree(&tree, &mut 0));
+    }
+
+    /// `projectWorkspaceTemplates`, run after every command and before every read: a template
+    /// projects when its workspace's tiled windows changed and its monitor matches. An inactive
+    /// one that projected before takes the windows as seen, so a return to its monitor projects
+    /// nothing (the daemon sends `--apply`, V61 b).
+    fn project_templates(&mut self) {
+        let Some(native) = &self.native else { return };
+        let mut due = vec![];
+        let mut seen = vec![];
+        for (name, entry) in &native.store {
+            let (Some(t), Ok(i)) = (&entry.template, self.idx(name)) else { continue };
+            let tiled: BTreeSet<u32> = self.tiled_ids(i).into_iter().collect();
+            if entry.membership.as_ref() == Some(&tiled) {
+                continue;
+            }
+            if self.condition_met(i, t.monitor) {
+                due.push((i, t.clone()));
+                seen.push((name.clone(), tiled));
+            } else if entry.membership.is_some() {
+                seen.push((name.clone(), tiled));
+            }
+        }
+        for (i, t) in due {
+            self.project(i, &t);
+        }
+        let store = &mut self.native.as_mut().expect("checked above").store;
+        for (name, tiled) in seen {
+            store.get_mut(&name).expect("listed above").membership = Some(tiled);
+        }
+    }
+
+    /// `setWorkspaceTemplate`: every check before any change, with the fork's stderr.
+    fn set_template(&mut self, ws: &str, p: &Payload) -> Result<(), String> {
+        let Some(native) = self.native.as_mut() else { return Err("Unrecognized subcommand 'set-workspace-template'".into()) };
+        if p.version != 1 {
+            return Err(format!("Unsupported template version {}. Supported version: 1", p.version));
+        }
+        if p.server_instance != native.instance {
+            return Err("The template was made for another AeroSpace server instance. Read the server instance again".into());
+        }
+        let template = p.root.clone().map(|root| Exported { monitor: p.monitor, root });
+        if let Some(old) = native.store.get_mut(ws) {
+            if p.generation < old.generation {
+                return Err(format!("Stale template generation {}. Workspace '{ws}' has generation {}", p.generation, old.generation));
+            }
+            if p.generation == old.generation {
+                return if old.template == template { Ok(()) } else { Err(format!("Workspace '{ws}' already has a different template at generation {}", old.generation)) };
+            }
+            if old.template == template {
+                old.generation = p.generation; // a re-push keeps a manual rearrangement
+                return Ok(());
+            }
+        }
+        native.store.insert(ws.into(), FakeTemplate { generation: p.generation, template, membership: None });
+        Ok(())
+    }
+
+    /// `set-workspace-template --apply`: projects now, or says why it cannot.
+    fn apply_template(&mut self, ws: &str) -> Result<(), String> {
+        let Some(native) = &self.native else { return Err("Unrecognized subcommand 'set-workspace-template'".into()) };
+        let Some(t) = native.store.get(ws).and_then(|e| e.template.clone()) else { return Err(format!("Workspace '{ws}' has no template")) };
+        let i = self.idx(ws)?;
+        let tiled: BTreeSet<u32> = self.tiled_ids(i).into_iter().collect();
+        if !self.condition_met(i, t.monitor) {
+            let entry = self.native.as_mut().and_then(|n| n.store.get_mut(ws)).expect("found above");
+            if entry.membership.is_some() {
+                entry.membership = Some(tiled);
+            }
+            let cond = serde_json::to_value(t.monitor).expect("a plain enum");
+            return Err(format!("The template of workspace '{ws}' is inactive: the monitor of the workspace is not '{}'", cond.as_str().unwrap_or_default()));
+        }
+        self.native.as_mut().and_then(|n| n.store.get_mut(ws)).expect("found above").membership = Some(tiled);
+        self.project(i, &t);
+        Ok(())
     }
 
     pub fn ws(&self, name: &str) -> &FakeWs {
@@ -418,11 +556,13 @@ impl FakeAero {
         if let Ok(w) = self.win_mut(id) {
             w.floating = floating;
         }
+        self.project_templates();
     }
 
     pub fn add_window(&mut self, ws: &str, id: u32, app: &str, title: &str, floating: bool) {
         let i = self.idx(ws).expect("no such fake workspace");
         self.ws[i].windows.push(FakeWin { id, app: app.into(), title: title.into(), floating });
+        self.project_templates();
     }
 
     pub fn win(&self, id: u32) -> Option<&FakeWin> {
@@ -438,12 +578,15 @@ impl FakeAero {
         let w = self.close_window(id).expect("no such fake window");
         let i = self.idx(to).expect("no such fake workspace");
         self.ws[i].windows.push(w);
+        self.project_templates();
     }
 
     pub fn close_window(&mut self, id: u32) -> Option<FakeWin> {
         let ws = self.ws.iter_mut().find(|w| w.windows.iter().any(|x| x.id == id))?;
         let i = ws.windows.iter().position(|x| x.id == id)?;
-        Some(ws.windows.remove(i))
+        let w = ws.windows.remove(i);
+        self.project_templates();
+        Some(w)
     }
 
     /// The workspace rows, without borrowing `self` mutably.
@@ -541,6 +684,7 @@ impl Aero for FakeAero {
     }
 
     fn windows(&mut self) -> anyhow::Result<Snapshot> {
+        self.project_templates();
         if self.fail_windows {
             anyhow::bail!("list-windows: connection refused");
         }
@@ -560,6 +704,7 @@ impl Aero for FakeAero {
     }
 
     fn window_details(&mut self) -> anyhow::Result<Vec<WinInfo>> {
+        self.project_templates();
         if self.fail_windows {
             anyhow::bail!("list-windows: connection refused");
         }
@@ -575,7 +720,45 @@ impl Aero for FakeAero {
         Ok(out)
     }
 
+    fn templates(&mut self) -> Probe {
+        if self.fail_templates {
+            return Probe::Unknown("aerospace list-workspace-templates --json: no answer within 5s; killed it".into());
+        }
+        let Some(native) = &self.native else { return Probe::Absent };
+        let workspaces = native
+            .store
+            .iter()
+            .map(|(ws, e)| Stored {
+                workspace: ws.clone(),
+                generation: e.generation,
+                monitor: e.template.as_ref().map(|t| t.monitor),
+                root: e.template.as_ref().map(|t| t.root.clone()),
+                last_result: None,
+            })
+            .collect();
+        Probe::Present(Listing { server_instance: native.instance.clone(), workspaces })
+    }
+
+    /// Every command is followed by a layout, and a layout projects templates first.
     fn run(&mut self, cmd: &Cmd) -> Result<(), String> {
+        let result = self.exec(cmd);
+        self.project_templates();
+        result
+    }
+
+    /// Tests feed `Msg::Window` / `Msg::SubscribeExit` themselves; the sink is unused.
+    fn subscribe(&mut self, _sink: Sink) -> anyhow::Result<Subscription> {
+        if self.fail_subscribe {
+            anyhow::bail!("cannot spawn `aerospace subscribe`");
+        }
+        let alive = Arc::new(AtomicBool::new(true));
+        self.subs.push(alive.clone());
+        Ok(Subscription::new(move || alive.store(false, Ordering::SeqCst)))
+    }
+}
+
+impl FakeAero {
+    fn exec(&mut self, cmd: &Cmd) -> Result<(), String> {
         self.log.push(cmd.clone());
         match cmd {
             Cmd::Move { ws, target, .. } => {
@@ -649,16 +832,87 @@ impl Aero for FakeAero {
             }
             Cmd::Tile { id } => self.win_mut(*id).map(|w| w.floating = false),
             Cmd::ReloadConfig => Ok(()),
+            Cmd::PushTemplate { ws, payload } => self.set_template(ws, payload),
+            Cmd::ApplyTemplate { ws } => self.apply_template(ws),
         }
     }
+}
 
-    /// Tests feed `Msg::Window` / `Msg::SubscribeExit` themselves; the sink is unused.
-    fn subscribe(&mut self, _sink: Sink) -> anyhow::Result<Subscription> {
-        if self.fail_subscribe {
-            anyhow::bail!("cannot spawn `aerospace subscribe`");
-        }
-        let alive = Arc::new(AtomicBool::new(true));
-        self.subs.push(alive.clone());
-        Ok(Subscription::new(move || alive.store(false, Ordering::SeqCst)))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Kind;
+    use crate::native::{TemplateNode, TemplateSplit};
+
+    /// `h[line, v[igcl, msgr]]` on the built-in, as the daemon exports it.
+    fn c_template(generation: u64, instance: &str) -> Cmd {
+        let slot = |a: &str| TemplateNode::Slot { app: a.into() };
+        let v = TemplateSplit { orientation: Axis::V, layout: Kind::Tiles, children: vec![slot("igcl"), slot("msgr")] };
+        let root = TemplateSplit { orientation: Axis::H, layout: Kind::Tiles, children: vec![slot("line"), TemplateNode::Split(v)] };
+        let payload = Payload { version: 1, server_instance: instance.into(), generation, monitor: Monitor::BuiltIn, root: Some(root) };
+        Cmd::PushTemplate { ws: "C".into(), payload }
+    }
+
+    fn with_root(cmd: Cmd, root: Option<TemplateSplit>) -> Cmd {
+        let Cmd::PushTemplate { ws, payload } = cmd else { unreachable!() };
+        Cmd::PushTemplate { ws, payload: Payload { root, ..payload } }
+    }
+
+    fn c_on_builtin() -> FakeAero {
+        let mut f = FakeAero::new(&desk3(), &[("C", 2, true, 0, Axis::H)], "C").with_native("S1");
+        f.add_window("C", 44, "line", "LINE", false);
+        f.add_window("C", 10, "igcl", "IGCL", false);
+        f.add_window("C", 49, "msgr", "Messenger", false);
+        f
+    }
+
+    fn stored(f: &mut FakeAero) -> Stored {
+        let Probe::Present(l) = f.templates() else { panic!("a fork build") };
+        assert_eq!(l.server_instance, "S1");
+        l.workspaces.into_iter().find(|s| s.workspace == "C").expect("C is stored")
+    }
+
+    #[test]
+    fn the_fake_store_follows_the_fork_generation_rules() {
+        let mut f = c_on_builtin();
+        f.run(&c_template(0, "S1")).unwrap();
+        assert_eq!((stored(&mut f).generation, stored(&mut f).monitor), (0, Some(Monitor::BuiltIn)));
+        f.run(&c_template(0, "S1")).expect("the same template at the same generation changes nothing");
+        let other = with_root(c_template(0, "S1"), Some(TemplateSplit { orientation: Axis::V, layout: Kind::Tiles, children: vec![] }));
+        assert_eq!(f.run(&other), Err("Workspace 'C' already has a different template at generation 0".into()));
+        f.run(&c_template(1, "S1")).unwrap();
+        assert_eq!(stored(&mut f).generation, 1, "a higher generation with the same template only bumps");
+        assert_eq!(f.run(&c_template(0, "S1")), Err("Stale template generation 0. Workspace 'C' has generation 1".into()));
+        assert_eq!(f.run(&c_template(2, "S0")), Err("The template was made for another AeroSpace server instance. Read the server instance again".into()));
+        f.run(&with_root(c_template(2, "S1"), None)).unwrap();
+        let s = stored(&mut f);
+        assert_eq!((s.generation, s.monitor, s.root), (2, None, None), "a clear keeps the entry and its generation");
+        assert_eq!(f.run(&Cmd::ApplyTemplate { ws: "C".into() }), Err("Workspace 'C' has no template".into()));
+        let mut stock = FakeAero::new(&desk3(), &[("C", 2, true, 1, Axis::H)], "C");
+        assert_eq!(stock.templates(), Probe::Absent);
+        assert_eq!(stock.run(&c_template(0, "S1")), Err("Unrecognized subcommand 'set-workspace-template'".into()));
+    }
+
+    #[test]
+    fn the_fake_projects_on_a_window_change_but_not_on_a_return_to_its_monitor() {
+        let built = |extra: &[u32]| Tree::Split(Axis::H, vec![Tree::Win(44), Tree::Split(Axis::V, [10, 49].iter().chain(extra).map(|&id| Tree::Win(id)).collect())]);
+        let mut f = c_on_builtin();
+        f.run(&c_template(0, "S1")).unwrap();
+        assert_eq!(f.tree("C"), built(&[]), "a new template projects at the next layout");
+        f.add_window("C", 50, "msgr", "Messenger", false);
+        assert_eq!(f.tree("C"), built(&[50]), "an arrival projects, no daemon command");
+        f.log.clear();
+        f.run(&Cmd::Move { ws: "C".into(), monitor: 3, target: "3".into() }).unwrap();
+        f.close_window(50);
+        f.run(&Cmd::Flatten { ws: "C".into() }).unwrap(); // the [[layout]] rule there
+        assert_eq!(
+            f.run(&Cmd::ApplyTemplate { ws: "C".into() }),
+            Err("The template of workspace 'C' is inactive: the monitor of the workspace is not 'built-in'".into())
+        );
+        f.run(&Cmd::Move { ws: "C".into(), monitor: 2, target: "2".into() }).unwrap();
+        let flat = Tree::Split(Axis::H, vec![Tree::Win(44), Tree::Win(10), Tree::Win(49)]);
+        assert_eq!(f.tree("C"), flat, "the windows it saw while away count as seen: no projection on return");
+        f.run(&Cmd::ApplyTemplate { ws: "C".into() }).unwrap();
+        assert_eq!(f.tree("C"), built(&[]));
     }
 }
