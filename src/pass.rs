@@ -383,8 +383,14 @@ pub fn sync(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, abort: &At
         }
     };
     fn round(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, listing: &native::Listing, abort: &AtomicBool, executed: &mut Vec<Executed>) -> Synced {
-        let mut synced = Synced { support: Native::Present { instance: listing.server_instance.clone() }, owned: native::held(wanted, listing), ..Synced::default() };
-        for p in native::plan_sync(wanted, listing) {
+        let plan = native::plan_sync(wanted, listing);
+        let mut synced = Synced {
+            support: Native::Present { instance: listing.server_instance.clone() },
+            owned: native::held(wanted, listing),
+            exhausted: plan.exhausted.into_iter().collect(),
+            ..Synced::default()
+        };
+        for p in plan.pushes {
             if abort.load(Ordering::SeqCst) {
                 break;
             }
@@ -1412,6 +1418,22 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         assert_eq!(f.native.as_ref().unwrap().instance, "S2");
         assert_eq!(f.guard.owned(), held, "owned = what the new server holds: {:?}", f.log);
         assert_eq!(held, BTreeSet::from(["C".to_string(), "D".to_string()]), "S2 got both: {:?}", f.log);
+    }
+
+    fn other_template() -> native::Exported {
+        native::Exported { monitor: native::Monitor::Any, root: native::TemplateSplit { orientation: Axis::H, layout: Kind::Tiles, children: vec![native::TemplateNode::Slot { app: "zzz".into() }] } }
+    }
+
+    #[test]
+    fn v59_an_exhausted_generation_leaves_that_workspace_not_owned_and_the_others_sync() {
+        let mut f = native_fake(2);
+        let at_max = crate::testutil::FakeTemplate { generation: u64::MAX, template: Some(other_template()), membership: None };
+        f.native.as_mut().unwrap().store.insert("C".into(), at_max);
+        let mut disk = Disk::default();
+        ok_pass(&mut f, &tpl_cfg(D_TPL), &mut disk, &[]);
+        assert_eq!(f.guard.owned(), BTreeSet::from(["D".to_string()]), "{:?}", f.log);
+        assert_eq!(f.guard.synced.exhausted, BTreeSet::from(["C".to_string()]));
+        assert!(f.log.iter().all(|c| !matches!(c, Cmd::PushTemplate { ws, .. } if ws == "C")), "no push that cannot succeed: {:?}", f.log);
     }
 
     #[test]

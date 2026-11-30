@@ -551,7 +551,7 @@ other AeroSpace build nothing changes.
   `{instance, owned: [..]}`) and `tripwire` (count).
 - I.nat.cli.explain — per template a `native:` line: `owned (generation G)` | `not exported: title slot` |
   `not exported: bundle-less slot` | `not exported: deeper than 32 levels` |
-  `not exported: when <pred>` | `not owned: <push error>` | `not owned: pinned` | `not owned: not synced yet` (no sync
+  `not exported: when <pred>` | `not owned: <push error>` | `not owned: generation exhausted` | `not owned: pinned` | `not owned: not synced yet` (no sync
   since the template appeared) | `absent` | `unknown`. `--json` gains `native`.
 - I.nat.cli.dryrun — pushes a pass would send appear in its command list; an owned rebuild shows as one
   `set-workspace-template --workspace C --apply` with the usual reason.
@@ -570,7 +570,9 @@ other AeroSpace build nothing changes.
   the template step (V44): one probe read, then a pure `plan_sync(wanted, stored) -> Vec<Push>`. Wanted = every
   effective template that exports (C29) and is not pinned, with `root` + `monitor`; plus a `null` root for each
   workspace AeroSpace stores a non-null root for that is not wanted (template removed, pinned, not exported). Equal
-  stored template → no push. Otherwise generation = stored + 1 (0 when none). The pass's triggers already cover
+  stored template → no push. Otherwise generation = stored + 1 (0 when none). A stored generation of `u64::MAX` has
+  no next one: that workspace gets no push, stays not owned, and warns `template C: AeroSpace's template generation is
+  exhausted; legacy path`; the other workspaces sync as usual (amended 2026-11-30, review). The pass's triggers already cover
   startup, profile change and lock, dock, config reload, unpin and server restart (#14). The pass's abort flag (V44)
   is checked before each push and before the retry, as the rebuild step checks it: a push can reproject at once
   (amended 2026-11-30, review). `pin` syncs at once.

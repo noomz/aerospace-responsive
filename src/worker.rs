@@ -690,9 +690,13 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         }
     }
 
-    /// V60: one warning per template AeroSpace refused twice, replaced by every sync.
+    /// V59, V60: one warning per template AeroSpace refused twice or holds at an exhausted
+    /// generation, replaced by every sync.
     fn warn_native(&mut self) {
-        let fresh = self.aero.guard.synced.refused.iter().map(|(ws, e)| (format!("refused-template:{ws}"), format!("template {ws}: AeroSpace refused it: {e}"))).collect();
+        let synced = &self.aero.guard.synced;
+        let refused = synced.refused.iter().map(|(ws, e)| (format!("refused-template:{ws}"), format!("template {ws}: AeroSpace refused it: {e}")));
+        let exhausted = synced.exhausted.iter().map(|ws| (format!("exhausted-template:{ws}"), format!("template {ws}: AeroSpace's template generation is exhausted; legacy path")));
+        let fresh = refused.chain(exhausted).collect();
         for m in self.warnings.replace(Class::Native, fresh) {
             crate::log!("warning: {m}");
         }
@@ -1060,8 +1064,9 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
             && let native::Probe::Present(listing) = self.aero.templates()
         {
             let wanted = native::wanted(r.templates.iter().map(|d| &d.template), pinned);
-            pushes = native::plan_sync(&wanted, &listing).into_iter().map(Cmd::from).collect();
-            owned = if self.observe { BTreeSet::new() } else { wanted.into_keys().collect() };
+            let plan = native::plan_sync(&wanted, &listing);
+            pushes = plan.pushes.into_iter().map(Cmd::from).collect();
+            owned = if self.observe { BTreeSet::new() } else { wanted.into_keys().filter(|ws| !plan.exhausted.contains(ws)).collect() };
         }
         Ok(pass::dry_run(r, &s, ds, pinned, plans, &self.persisted.template_records, &details, &pushes, &owned))
     }
@@ -2995,6 +3000,20 @@ mod tests {
         assert!(matches!(&w.aero.log[..], [Cmd::PushTemplate { payload, .. }, Cmd::ApplyTemplate { .. }] if payload.server_instance == "S2" && payload.generation == 0), "{:?}", w.aero.log);
         assert_eq!(w.aero.guard.synced.support, native::Native::Present { instance: "S2".into() });
         assert_eq!(w.aero.tree("C"), Tree::Split(Axis::H, vec![Tree::Win(44), Tree::Win(10)]), "AeroSpace projected it");
+    }
+
+    #[test]
+    fn v59_an_exhausted_generation_warns_and_explain_says_so() {
+        let mut f = tpl_on_3().with_native("S1");
+        let other = native::Exported { monitor: native::Monitor::Any, root: native::TemplateSplit { orientation: Axis::H, layout: crate::config::Kind::Tiles, children: vec![native::TemplateNode::Slot { app: "zzz".into() }] } };
+        f.native.as_mut().unwrap().store.insert("C".into(), crate::testutil::FakeTemplate { generation: u64::MAX, template: Some(other), membership: None });
+        let (mut w, _d) = live(f, &tpl_any());
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        let st = ask(&mut w, Request::Status);
+        assert_eq!(st.exit, 4);
+        assert!(st.text.contains("template C: AeroSpace's template generation is exhausted; legacy path"), "{}", st.text);
+        assert!(ask(&mut w, Request::Explain { config: None }).text.contains("native: not owned: generation exhausted\n"));
     }
 
     #[test]

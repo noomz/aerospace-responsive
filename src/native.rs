@@ -212,40 +212,48 @@ pub fn wanted<'a>(
         .collect()
 }
 
+/// V59: what one sync sends, and the workspaces it cannot update or clear because AeroSpace
+/// holds them at generation `u64::MAX`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub pushes: Vec<Push>,
+    pub exhausted: Vec<String>,
+}
+
 /// V59, desired vs stored: a push per wanted template AeroSpace does not hold as is, and a
 /// null root per template it holds that is not wanted. Generation = stored + 1, or 0 when
-/// AeroSpace never held one there.
-pub fn plan_sync(wanted: &BTreeMap<String, Exported>, stored: &Listing) -> Vec<Push> {
+/// AeroSpace never held one there; none past `u64::MAX`.
+pub fn plan_sync(wanted: &BTreeMap<String, Exported>, stored: &Listing) -> Plan {
     let held = |ws: &str| stored.workspaces.iter().find(|s| s.workspace == ws);
-    let push = |ws: &str, monitor: Monitor, root: Option<TemplateSplit>| {
-        let generation = held(ws).map_or(0, |s| s.generation + 1);
-        Push {
-            ws: ws.into(),
-            payload: Payload {
-                version: VERSION,
-                server_instance: stored.server_instance.clone(),
-                generation,
-                monitor,
-                root,
-            },
+    let mut plan = Plan::default();
+    let mut push = |ws: &str, monitor: Monitor, root: Option<TemplateSplit>| {
+        match held(ws).map_or(Some(0), |s| s.generation.checked_add(1)) {
+            Some(generation) => plan.pushes.push(Push {
+                ws: ws.into(),
+                payload: Payload {
+                    version: VERSION,
+                    server_instance: stored.server_instance.clone(),
+                    generation,
+                    monitor,
+                    root,
+                },
+            }),
+            None => plan.exhausted.push(ws.into()),
         }
     };
-    let mut out: Vec<Push> = wanted
+    for (ws, e) in wanted.iter().filter(|(ws, e)| {
+        !held(ws).is_some_and(|s| s.monitor == Some(e.monitor) && s.root.as_ref() == Some(&e.root))
+    }) {
+        push(ws, e.monitor, Some(e.root.clone()));
+    }
+    for s in stored
+        .workspaces
         .iter()
-        .filter(|(ws, e)| {
-            !held(ws)
-                .is_some_and(|s| s.monitor == Some(e.monitor) && s.root.as_ref() == Some(&e.root))
-        })
-        .map(|(ws, e)| push(ws, e.monitor, Some(e.root.clone())))
-        .collect();
-    out.extend(
-        stored
-            .workspaces
-            .iter()
-            .filter(|s| s.root.is_some() && !wanted.contains_key(&s.workspace))
-            .map(|s| push(&s.workspace, Monitor::Any, None)),
-    );
-    out
+        .filter(|s| s.root.is_some() && !wanted.contains_key(&s.workspace))
+    {
+        push(&s.workspace, Monitor::Any, None);
+    }
+    plan
 }
 
 /// V60: the wanted templates `stored` already holds as they are, with their generation.
@@ -314,6 +322,8 @@ pub struct Synced {
     pub owned: BTreeMap<String, Owned>,
     /// Workspace → AeroSpace's stderr, for pushes refused twice.
     pub refused: BTreeMap<String, String>,
+    /// Workspaces AeroSpace holds at generation `u64::MAX`: no push can change them.
+    pub exhausted: std::collections::BTreeSet<String>,
 }
 
 /// The daemon's view of AeroSpace's template store for this server run. It sits where every
@@ -408,6 +418,9 @@ impl Guard {
                 (Err(why), _) => format!("not exported: {why}"),
                 (Ok(e), Some(o)) if e == o.template => format!("owned (generation {})", o.generation),
                 (Ok(_), _) if pinned.contains(&t.workspace) => "not owned: pinned".into(),
+                (Ok(_), _) if self.synced.exhausted.contains(&t.workspace) => {
+                    "not owned: generation exhausted".into()
+                }
                 (Ok(_), _) => self
                     .synced
                     .refused
@@ -810,11 +823,11 @@ mod tests {
     fn v59_plan_sync_pushes_only_what_aerospace_does_not_hold() {
         let want = BTreeMap::from([("C".to_string(), c())]);
         assert_eq!(
-            plan_sync(&want, &listing(&[("C", 4, Some(&c()))])),
+            plan_sync(&want, &listing(&[("C", 4, Some(&c()))])).pushes,
             [],
             "equal stored template: no push"
         );
-        let first = plan_sync(&want, &listing(&[]));
+        let first = plan_sync(&want, &listing(&[])).pushes;
         assert_eq!(first.len(), 1);
         assert_eq!(
             (
@@ -829,13 +842,13 @@ mod tests {
             monitor: Monitor::Any,
             ..c()
         };
-        let changed = plan_sync(&want, &listing(&[("C", 4, Some(&other))]));
+        let changed = plan_sync(&want, &listing(&[("C", 4, Some(&other))])).pushes;
         assert_eq!(
             (changed[0].payload.generation, changed[0].payload.monitor),
             (5, Monitor::BuiltIn),
             "changed: stored + 1"
         );
-        let cleared = plan_sync(&want, &listing(&[("C", 6, None)]));
+        let cleared = plan_sync(&want, &listing(&[("C", 6, None)])).pushes;
         assert_eq!(
             cleared[0].payload.generation, 7,
             "a cleared entry keeps its generation"
@@ -845,7 +858,7 @@ mod tests {
     #[test]
     fn v59_plan_sync_clears_what_is_no_longer_wanted() {
         let none = BTreeMap::new();
-        let pushes = plan_sync(&none, &listing(&[("C", 2, Some(&c())), ("D", 3, None)]));
+        let pushes = plan_sync(&none, &listing(&[("C", 2, Some(&c())), ("D", 3, None)])).pushes;
         assert_eq!(pushes.len(), 1, "D is already clear: {pushes:?}");
         assert_eq!(
             (
@@ -869,13 +882,23 @@ mod tests {
     }
 
     #[test]
+    fn v59_plan_sync_sends_nothing_where_the_generation_is_exhausted() {
+        let want = BTreeMap::from([("C".to_string(), c()), ("D".to_string(), c())]);
+        let other = Exported { monitor: Monitor::Any, ..c() };
+        let stored = listing(&[("C", u64::MAX, Some(&other)), ("E", u64::MAX, Some(&c()))]);
+        let plan = plan_sync(&want, &stored);
+        assert_eq!(plan.pushes.iter().map(|p| p.ws.as_str()).collect::<Vec<_>>(), ["D"]);
+        assert_eq!(plan.exhausted, ["C", "E"], "an update and a clear that cannot succeed");
+    }
+
+    #[test]
     fn v59_a_new_server_instance_starts_over_at_generation_zero() {
         let want = BTreeMap::from([("C".to_string(), c())]);
         let fresh = Listing {
             server_instance: "S2".into(),
             workspaces: vec![],
         };
-        let p = &plan_sync(&want, &fresh)[0];
+        let p = &plan_sync(&want, &fresh).pushes[0];
         assert_eq!(
             (p.payload.server_instance.as_str(), p.payload.generation),
             ("S2", 0)
