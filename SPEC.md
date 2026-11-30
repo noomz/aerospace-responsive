@@ -523,7 +523,10 @@ other AeroSpace build nothing changes.
 - C29 Export is partial. AeroSpace slots match by app bundle id only, and its monitor condition is `any`,
   `built-in` or `portrait`. A template with a `title` slot, or a `when` other than absent, `{ builtin = true }` or
   `{ portrait = true }`, stays on the legacy path, and explain says why. Weights, focus, accordion inside the tree:
-  out of scope (C25).
+  out of scope (C25). Amended 2026-11-30 (review): a slot with `app = "NULL-APP-BUNDLE-ID"` stays on the legacy path
+  too (`bundle-less slot`), because AeroSpace's projector matches the raw optional bundle id and would put those
+  windows in the rest group (V64). So does a template deeper than 32 levels, the root split counted as level 1
+  (`deeper than 32 levels`): this daemon is the only pusher, and the probe must decode every listing it leaves.
 - C30 Never poll (C2). Sync runs inside triggers that already exist; no timer retries a failed push or `--apply`.
 - C31 Rest-window order differs, by design. AeroSpace keeps rest windows in tree order; the daemon cannot read tree
   order (C20) and sorts them by id. The shared fixture (V64) lists windows by ascending id, so the two agree there.
@@ -547,6 +550,7 @@ other AeroSpace build nothing changes.
   nothing owned) | `; native absent` | `; native unknown`, and `; tripwire N` when N > 0. `--json` gains `native` (`absent` | `unknown` |
   `{instance, owned: [..]}`) and `tripwire` (count).
 - I.nat.cli.explain — per template a `native:` line: `owned (generation G)` | `not exported: title slot` |
+  `not exported: bundle-less slot` | `not exported: deeper than 32 levels` |
   `not exported: when <pred>` | `not owned: <push error>` | `not owned: pinned` | `not owned: not synced yet` (no sync
   since the template appeared) | `absent` | `unknown`. `--json` gains `native`.
 - I.nat.cli.dryrun — pushes a pass would send appear in its command list; an owned rebuild shows as one

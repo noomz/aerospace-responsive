@@ -50,6 +50,10 @@ pub struct Exported {
 pub enum NotExported {
     /// AeroSpace slots match by app only.
     TitleSlot,
+    /// AeroSpace matches the raw optional bundle id, never `NULL-APP-BUNDLE-ID` (V64).
+    BundlelessSlot,
+    /// More than `MAX_DEPTH` nested splits, the root counted as one.
+    TooDeep,
     /// A `when` other than absent, `{ builtin = true }` or `{ portrait = true }`, in words.
     When(String),
 }
@@ -58,22 +62,36 @@ impl fmt::Display for NotExported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             NotExported::TitleSlot => write!(f, "title slot"),
+            NotExported::BundlelessSlot => write!(f, "bundle-less slot"),
+            NotExported::TooDeep => write!(f, "deeper than {MAX_DEPTH} levels"),
             NotExported::When(words) => write!(f, "when {words}"),
         }
     }
 }
 
+/// C29: the deepest template the daemon pushes, in splits with the root as level 1. The probe
+/// decodes AeroSpace's listing, and serde_json's recursion limit sits above this depth.
+pub const MAX_DEPTH: usize = 32;
+
 /// C29: `t` as AeroSpace can hold it, or why it cannot.
 pub fn export(t: &Template) -> Result<Exported, NotExported> {
-    fn split(axis: Axis, nodes: &[Node]) -> Result<TemplateSplit, NotExported> {
+    fn split(axis: Axis, nodes: &[Node], depth: usize) -> Result<TemplateSplit, NotExported> {
+        if depth > MAX_DEPTH {
+            return Err(NotExported::TooDeep);
+        }
         let children = nodes
             .iter()
             .map(|n| match n {
                 Node::Slot(Slot { title: Some(_), .. }) => Err(NotExported::TitleSlot),
+                Node::Slot(Slot { app, .. }) if app == crate::aero::NULL_APP => {
+                    Err(NotExported::BundlelessSlot)
+                }
                 Node::Slot(Slot { app, title: None }) => {
                     Ok(TemplateNode::Slot { app: app.clone() })
                 }
-                Node::Container(c) => split(axis.opposite(), c).map(TemplateNode::Split),
+                Node::Container(c) => {
+                    split(axis.opposite(), c, depth + 1).map(TemplateNode::Split)
+                }
             })
             .collect::<Result<_, _>>()?;
         Ok(TemplateSplit {
@@ -106,7 +124,7 @@ pub fn export(t: &Template) -> Result<Exported, NotExported> {
     };
     Ok(Exported {
         monitor,
-        root: split(t.root, &t.tree)?,
+        root: split(t.root, &t.tree, 1)?,
     })
 }
 
@@ -701,6 +719,32 @@ mod tests {
                 .monitor,
             Monitor::Portrait
         );
+    }
+
+    #[test]
+    fn c29_a_bundle_less_slot_stays_on_the_legacy_path() {
+        // AeroSpace's projector matches the raw optional bundle id; the daemon's reads say
+        // NULL-APP-BUNDLE-ID for such apps, so the two would place those windows apart (V64).
+        let e = export(&tpl("", r#"[{ app = "a" }, [{ app = "NULL-APP-BUNDLE-ID" }]]"#)).unwrap_err();
+        assert_eq!((e.clone(), e.to_string()), (NotExported::BundlelessSlot, "bundle-less slot".to_string()));
+    }
+
+    /// A template whose root split holds `levels - 1` nested splits around one slot.
+    fn deep(levels: usize) -> Template {
+        let mut tree = vec![Node::Slot(Slot { app: "a".into(), title: None })];
+        for _ in 1..levels {
+            tree = vec![Node::Container(tree)];
+        }
+        Template { workspace: "C".into(), when: None, root: Axis::H, tree, source: "test".into() }
+    }
+
+    #[test]
+    fn c29_export_refuses_a_template_deeper_than_32_levels_and_the_probe_reads_one_of_32() {
+        assert_eq!(export(&deep(33)).map_err(|e| e.to_string()), Err("deeper than 32 levels".into()));
+        let e = export(&deep(32)).expect("32 levels export");
+        let stored = Stored { workspace: "C".into(), generation: 0, monitor: Some(e.monitor), root: Some(e.root), last_result: None };
+        let wire = serde_json::to_vec(&Listing { server_instance: "S1".into(), workspaces: vec![stored] }).unwrap();
+        assert!(matches!(classify(true, &wire, ""), Probe::Present(_)), "serde_json's recursion limit must not make the probe Unknown");
     }
 
     fn listing(entries: &[(&str, u64, Option<&Exported>)]) -> Listing {

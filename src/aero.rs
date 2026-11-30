@@ -256,8 +256,10 @@ pub enum WindowEvent {
 }
 
 /// What `%{app-bundle-id}` prints for an app without one, so events and reads agree.
+pub(crate) const NULL_APP: &str = "NULL-APP-BUNDLE-ID";
+
 pub(crate) fn null_app() -> String {
-    "NULL-APP-BUNDLE-ID".into()
+    NULL_APP.into()
 }
 
 /// The window events in one line of `aerospace subscribe` output. The CLI prints each socket
