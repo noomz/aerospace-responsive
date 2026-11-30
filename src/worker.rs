@@ -504,6 +504,11 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         if !cleared.is_empty() {
             crate::log!("pin cleared (workspace empty): {}", cleared.join(" "));
             self.save_state();
+            // V59: this pass synced with the old pins; AeroSpace needs the template back before
+            // the next window lands.
+            if let Err(e) = self.sync_now() {
+                crate::log!("workspace template: sync after the pin cleared failed; the next pass tries again: {e}");
+            }
         }
         for (ws, err) in &rep.refused {
             let (key, msg) = (format!("refused:{ws}"), format!("move of workspace {ws} was refused: {err}"));
@@ -3046,6 +3051,21 @@ mod tests {
         w.tick(later());
         assert!(matches!(&w.aero.log[..], [Cmd::PushTemplate { payload, .. }, Cmd::ApplyTemplate { .. }] if payload.root.is_some() && payload.generation == 2), "{:?}", w.aero.log);
         assert!(ask(&mut w, Request::Explain { config: None }).text.contains("native: owned (generation 2)\n"));
+    }
+
+    #[test]
+    fn v59_a_pin_that_expires_on_an_empty_workspace_pushes_the_template_back() {
+        let (mut w, _d) = native_built();
+        assert_eq!(ask(&mut w, Request::Pin { workspace: Some("C".into()) }).exit, 0);
+        for id in [44, 10] {
+            w.aero.close_window(id);
+        }
+        w.aero.log.clear();
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(w.persisted.pins.is_empty(), "the pin expired");
+        assert!(w.aero.log.iter().any(|c| matches!(c, Cmd::PushTemplate { ws, payload } if ws == "C" && payload.root.is_some())), "AeroSpace holds it before the next window: {:?}", w.aero.log);
+        assert!(w.aero.guard.owned().contains("C"));
     }
 
     #[test]

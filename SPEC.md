@@ -576,7 +576,8 @@ other AeroSpace build nothing changes.
   exhausted; legacy path`; the other workspaces sync as usual (amended 2026-11-30, review). The pass's triggers already cover
   startup, profile change and lock, dock, config reload, unpin and server restart (#14). The pass's abort flag (V44)
   is checked before each push and before the retry, as the rebuild step checks it: a push can reproject at once
-  (amended 2026-11-30, review). `pin` syncs at once. The local pin
+  (amended 2026-11-30, review). `pin` syncs at once, and so does a pass that clears a pin
+  because its workspace is empty (that pass synced with the old pins; amended 2026-11-30, review). The local pin
   stands either way; when AeroSpace refused the clear, its generation is exhausted, or its store did not answer, the
   reply adds `AeroSpace still holds C's template: <why>` (or `may still hold`) and exits 4 (amended 2026-11-30,
   review).
