@@ -523,6 +523,16 @@ mod tests {
     }
 
     #[test]
+    fn the_published_package_carries_the_fixture_the_tests_include() {
+        let manifest: toml::Table = include_str!("../Cargo.toml").parse().unwrap();
+        let include = manifest["package"]["include"].as_array().unwrap();
+        assert!(
+            include.iter().any(|p| p.as_str().is_some_and(|p| "/tests/fixtures/template-projection.json".starts_with(p))),
+            "cargo package would drop the fixture: {include:?}"
+        );
+    }
+
+    #[test]
     fn v64_the_shared_fixture_is_the_pinned_one() {
         assert_eq!(
             format!("{:x}", Sha256::digest(FIXTURE)),
