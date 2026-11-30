@@ -499,7 +499,7 @@ Drafted 2026-11-30 for issue #15 (payload and push rules: #14; fixes the first-d
 specs above (last used C25, V57, T46, B11).
 Terms (add to `CONTEXT.md`, T53): **Native template** = a workspace template held by AeroSpace itself (fork
 `trial/native-templates`), projected before every layout. **Owned workspace** = one whose native template is the one
-the daemon wants, on the running AeroSpace server; AeroSpace is its only tree writer.
+the daemon wants, on the running AeroSpace server; while its template applies (V42), AeroSpace is its only tree writer.
 
 ## §G goal
 
@@ -512,8 +512,11 @@ other AeroSpace build nothing changes.
 - C26 Fork delta, scoped. C19 (stock commands only) still holds for the legacy path. The native path uses the fork's
   `list-workspace-templates --json` and `set-workspace-template --workspace W --stdin | --apply`, and only after the
   probe (V58) found them.
-- C27 One writer per workspace. An owned workspace (V60) gets no flatten, layout, move or join from the daemon, from
-  any trigger. A workspace that is not owned keeps every legacy writer (V40-V57) unchanged.
+- C27 One writer per workspace. An owned workspace (V60) whose template applies (V42) gets no flatten, layout, move
+  or join from the daemon, from any trigger. Where its `when` fails, AeroSpace's template is inactive and the
+  `[[layout]]` rule writes it as before (V63). A workspace that is not owned keeps every legacy writer (V40-V57)
+  unchanged. Amended 2026-11-30 (T50): the draft said "from any trigger" for every owned workspace, which V61 and V63
+  contradicted for a docked one.
 - C28 Drift repair off for owned workspaces (amends C21, V56 for them only). AeroSpace keeps a hand-made rearrangement
   of the same windows until the next arrival, departure, template change or `--apply`. This reverses the B10 ruling
   for owned workspaces, as #15 asks. Pin stays the opt-out.
@@ -529,7 +532,8 @@ other AeroSpace build nothing changes.
 
 - I.nat.probe — `aerospace list-workspace-templates --json` →
   `{"server-instance": S, "workspaces": [{"workspace", "generation", "monitor", "root" | null, "last-result"}]}`.
-  Exit 2 with stderr exactly `Unrecognized subcommand 'list-workspace-templates'` = no support.
+  Stderr exactly `Unrecognized subcommand 'list-workspace-templates'` = no support (the CLI exits 2 with it; the exit
+  code is not checked, amended 2026-11-30).
 - I.nat.push — `aerospace set-workspace-template --workspace W --stdin`, one JSON line on stdin:
   `{"version":1,"server-instance":S,"generation":G,"monitor":"any"|"built-in"|"portrait","root":SPLIT|null}`;
   `SPLIT = {"type":"split","orientation":"h"|"v","layout":"tiles","children":[SPLIT | {"type":"slot","app-bundle-id":A}]}`.
@@ -539,11 +543,12 @@ other AeroSpace build nothing changes.
   same call deadline.
 - I.nat.apply — `aerospace set-workspace-template --workspace W --apply` (`Cmd::ApplyTemplate { ws }`). Changes the
   tree only when it differs; fails while the template is inactive (monitor unmet, invisible window, rules pending).
-- I.nat.cli.status — the I.tpl.cli.status line gains `; native C D` (owned workspaces) or `; native absent` |
-  `; native unknown`, and `; tripwire N` when N > 0. `--json` gains `native` (`absent` | `unknown` |
+- I.nat.cli.status — the I.tpl.cli.status line gains `; native C D` (owned workspaces) or `; native none` (supported,
+  nothing owned) | `; native absent` | `; native unknown`, and `; tripwire N` when N > 0. `--json` gains `native` (`absent` | `unknown` |
   `{instance, owned: [..]}`) and `tripwire` (count).
 - I.nat.cli.explain — per template a `native:` line: `owned (generation G)` | `not exported: title slot` |
-  `not exported: when <pred>` | `not owned: <push error>` | `absent` | `unknown`. `--json` gains `native`.
+  `not exported: when <pred>` | `not owned: <push error>` | `not owned: pinned` | `not owned: not synced yet` (no sync
+  since the template appeared) | `absent` | `unknown`. `--json` gains `native`.
 - I.nat.cli.dryrun — pushes a pass would send appear in its command list; an owned rebuild shows as one
   `set-workspace-template --workspace C --apply` with the usual reason.
 - I.nat.fixture — `tests/fixtures/template-projection.json`:
