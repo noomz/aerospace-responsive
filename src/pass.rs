@@ -255,10 +255,12 @@ impl Rebuild {
         let wins = on(&t.workspace, details);
         let record = template::wanted(t, &wins);
         let (why, drift) = template::judge(t, &wins, records.get(&t.workspace), &record, owned);
-        let cmds = match owned {
-            true if wins.iter().any(WinInfo::tiled) => vec![Cmd::ApplyTemplate { ws: t.workspace.clone() }],
-            true => vec![],
-            false => template::rebuild(t, &wins),
+        let cmds = if !owned {
+            template::rebuild(t, &wins)
+        } else if wins.iter().any(WinInfo::tiled) {
+            vec![Cmd::ApplyTemplate { ws: t.workspace.clone() }]
+        } else {
+            vec![]
         };
         Rebuild { workspace: t.workspace.clone(), why, drift, cmds, record }
     }

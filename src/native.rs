@@ -6,7 +6,7 @@ use crate::config::{Axis, Kind, Node, Pred, Slot};
 use crate::template::{self, Template, Tree};
 use crate::world::WinInfo;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// A template split as AeroSpace stores it (`TemplateSplit` in the fork). Its children alternate
@@ -100,26 +100,12 @@ pub fn export(t: &Template) -> Result<Exported, NotExported> {
             children,
         })
     }
+    let builtin = Pred { builtin: Some(true), ..Pred::default() };
+    let portrait = Pred { portrait: Some(true), ..Pred::default() };
     let monitor = match &t.when {
         None => Monitor::Any,
-        Some(p)
-            if *p
-                == (Pred {
-                    builtin: Some(true),
-                    ..Pred::default()
-                }) =>
-        {
-            Monitor::BuiltIn
-        }
-        Some(p)
-            if *p
-                == (Pred {
-                    portrait: Some(true),
-                    ..Pred::default()
-                }) =>
-        {
-            Monitor::Portrait
-        }
+        Some(p) if *p == builtin => Monitor::BuiltIn,
+        Some(p) if *p == portrait => Monitor::Portrait,
         Some(p) => return Err(NotExported::When(template::pred_words(p))),
     };
     Ok(Exported {
@@ -203,7 +189,7 @@ impl From<Push> for crate::aero::Cmd {
 /// workspace is not pinned (V46).
 pub fn wanted<'a>(
     templates: impl IntoIterator<Item = &'a Template>,
-    pinned: &std::collections::BTreeSet<String>,
+    pinned: &BTreeSet<String>,
 ) -> BTreeMap<String, Exported> {
     templates
         .into_iter()
@@ -323,7 +309,7 @@ pub struct Synced {
     /// Workspace → AeroSpace's stderr, for pushes refused twice.
     pub refused: BTreeMap<String, String>,
     /// Workspaces AeroSpace holds at generation `u64::MAX`: no push can change them.
-    pub exhausted: std::collections::BTreeSet<String>,
+    pub exhausted: BTreeSet<String>,
 }
 
 /// The daemon's view of AeroSpace's template store for this server run. It sits where every
@@ -332,7 +318,7 @@ pub struct Synced {
 pub struct Guard {
     pub synced: Synced,
     /// Workspace → the monitors its template applies on (V42), from the last resolve.
-    pub applies_on: BTreeMap<String, std::collections::BTreeSet<u32>>,
+    pub applies_on: BTreeMap<String, BTreeSet<u32>>,
     /// Workspace → monitor, from the latest window read and the moves since.
     monitor_of: BTreeMap<String, u32>,
     /// Window id → workspace, from the latest window read: a window command's target (V63).
@@ -350,13 +336,13 @@ impl Guard {
     pub fn adopt(
         &mut self,
         synced: Synced,
-        applies_on: BTreeMap<String, std::collections::BTreeSet<u32>>,
+        applies_on: BTreeMap<String, BTreeSet<u32>>,
     ) {
         self.synced = synced;
         self.applies_on = applies_on;
     }
 
-    pub fn owned(&self) -> std::collections::BTreeSet<String> {
+    pub fn owned(&self) -> BTreeSet<String> {
         self.synced.owned.keys().cloned().collect()
     }
 
@@ -415,7 +401,7 @@ impl Guard {
     }
 
     /// I.nat.cli.explain: `t`'s `native:` line.
-    pub fn line(&self, t: &Template, pinned: &std::collections::BTreeSet<String>) -> String {
+    pub fn line(&self, t: &Template, pinned: &BTreeSet<String>) -> String {
         match &self.synced.support {
             Native::Absent => "absent".into(),
             Native::Unknown => "unknown".into(),
@@ -881,7 +867,7 @@ mod tests {
         };
         let w = wanted(
             [&titled, &pinned_c],
-            &std::collections::BTreeSet::from(["P".to_string()]),
+            &BTreeSet::from(["P".to_string()]),
         );
         assert!(w.is_empty(), "{w:?}");
     }
