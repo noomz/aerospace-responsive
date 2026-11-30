@@ -328,7 +328,9 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
 
     fn fire(&mut self) {
         let p = self.pending.take().expect("fire only with a pending run");
-        self.backstop = None; // any pass satisfies the backstop
+        if p.full {
+            self.backstop = None; // a verify-only pass never syncs templates (V59)
+        }
         if !self.aero_up {
             crate::log!("pass skipped: AeroSpace is not running");
             return reply_all(p.waiters, Response::err("AeroSpace is not running"));
@@ -2318,6 +2320,15 @@ mod tests {
         assert!(w.backstop.is_some());
         w.tick(later());
         assert!(!w.aero.log.is_empty());
+    }
+
+    #[test]
+    fn a_verify_before_the_backstop_keeps_it_armed() {
+        let (mut w, _d) = worker_with(docked(), all_screens(), false);
+        w.handle(Msg::AeroSocket(true));
+        w.handle(Msg::Window(WindowEvent::WindowDetected {}));
+        w.fire();
+        assert!(w.backstop.is_some(), "only a full pass satisfies the backstop");
     }
 
     #[test]
