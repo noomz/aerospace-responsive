@@ -1403,13 +1403,15 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         let mut disk = Disk::default();
         ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
         for round in 0..2 {
-            // Docked: C sits on the portrait, where its `when` fails and the [[layout]] rule flattens it.
-            f.run(&Cmd::Move { ws: "C".into(), monitor: 1, target: "1".into() }).unwrap();
+            // Docked: C sits on the landscape panel, where its `when` fails and the layout fallback
+            // turns its root to `h`.
+            f.run(&Cmd::Move { ws: "C".into(), monitor: 3, target: "3".into() }).unwrap();
             f.log.clear();
             ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
             assert!(!disk.records.contains_key("C"), "round {round}: stale record dropped (V41)");
             assert_eq!(applies(&f.log), 0, "round {round}: {:?}", f.log);
             assert!(f.guard.owned().contains("C"), "AeroSpace still holds it; its monitor condition is unmet");
+            assert!(f.log.contains(&Cmd::Layout { ws: "C".into(), axis: Axis::H }) && f.guard.tripped == 0, "V63: owned but not applying passes the tripwire: {:?}", f.log);
             // Undocked: back on the built-in. AeroSpace does not re-project a return by itself.
             f.run(&Cmd::Move { ws: "C".into(), monitor: 2, target: "2".into() }).unwrap();
             f.log.clear();

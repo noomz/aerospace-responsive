@@ -288,6 +288,10 @@ pub struct Guard {
     pub applies_on: BTreeMap<String, std::collections::BTreeSet<u32>>,
     /// Workspace → monitor, from the latest window read and the moves since.
     monitor_of: BTreeMap<String, u32>,
+    /// Window id → workspace, from the latest window read: a window command's target (V63).
+    window_ws: BTreeMap<u32, String>,
+    /// Tree commands the tripwire stopped this daemon run (V63).
+    pub tripped: u64,
 }
 
 impl Guard {
@@ -316,6 +320,31 @@ impl Guard {
                 .monitor_of
                 .get(ws)
                 .is_some_and(|m| self.applies_on.get(ws).is_some_and(|on| on.contains(m)))
+    }
+
+    /// V63: the owned, applying workspace a tree command targets, if any. Such a command must
+    /// never run: AeroSpace is that workspace's only tree writer (C27).
+    pub fn trips(&self, cmd: &crate::aero::Cmd) -> Option<String> {
+        use crate::aero::Cmd;
+        let ws = match cmd {
+            Cmd::Flatten { ws } | Cmd::Layout { ws, .. } | Cmd::LayoutKind { ws, .. } => ws.clone(),
+            Cmd::MoveWindow { id, .. } | Cmd::JoinWith { id, .. } => {
+                self.window_ws.get(id)?.clone()
+            }
+            _ => return None,
+        };
+        self.owns_applying(&ws).then_some(ws)
+    }
+
+    /// I.nat.cli.status: `absent` | `unknown` | `{instance, owned}`.
+    pub fn status(&self) -> serde_json::Value {
+        match &self.synced.support {
+            Native::Absent => "absent".into(),
+            Native::Unknown => "unknown".into(),
+            Native::Present { instance } => {
+                serde_json::json!({ "instance": instance, "owned": self.owned() })
+            }
+        }
     }
 
     /// I.nat.cli.explain: `t`'s `native:` line.
@@ -383,18 +412,32 @@ impl<A: crate::aero::Aero> crate::aero::Aero for Guarded<A> {
             .iter()
             .map(|w| (w.workspace.clone(), w.monitor))
             .collect();
+        self.guard.window_ws = s
+            .windows
+            .iter()
+            .map(|w| (w.id, w.workspace.clone()))
+            .collect();
         Ok(s)
     }
     fn workspaces(&mut self) -> anyhow::Result<Vec<crate::world::WorkspaceRow>> {
         self.inner.workspaces()
     }
     fn window_details(&mut self) -> anyhow::Result<Vec<WinInfo>> {
-        self.inner.window_details()
+        let d = self.inner.window_details()?;
+        self.guard.window_ws = d.iter().map(|w| (w.id, w.workspace.clone())).collect();
+        Ok(d)
     }
     fn templates(&mut self) -> Probe {
         self.inner.templates()
     }
+    /// The one place every command passes (V63): a tree command on an owned, applying workspace
+    /// is skipped, logged and counted.
     fn run(&mut self, cmd: &crate::aero::Cmd) -> Result<(), String> {
+        if let Some(ws) = self.guard.trips(cmd) {
+            crate::log!("tripwire: {cmd} on owned {ws}");
+            self.guard.tripped += 1;
+            return Ok(());
+        }
         let result = self.inner.run(cmd);
         if let (Ok(()), crate::aero::Cmd::Move { ws, monitor, .. }) = (&result, cmd) {
             self.guard.monitor_of.insert(ws.clone(), *monitor);

@@ -52,14 +52,27 @@ pub struct TemplateStatus {
     /// V56: workspace → the next pass's reason, for each applied tree that drifted
     /// (`tree drifted (IGCL: v_tiles wanted, h_tiles live)`). Empty when the read failed.
     pub drifted: BTreeMap<String, String>,
+    /// I.nat.cli.status: `"absent"` | `"unknown"` | `{instance, owned: [..]}`.
+    pub native: serde_json::Value,
+    /// V63: tree commands the tripwire stopped.
+    pub tripwire: u64,
 }
 
 impl TemplateStatus {
-    /// `workspace template: live; C applied`, then `; C pending: tree drifted (…)` per drifted tree.
+    /// `workspace template: live; C applied`, then `; C pending: tree drifted (…)` per drifted tree,
+    /// then `; native C D` (owned) | `; native absent` | `; native unknown`, and `; tripwire N`.
     pub fn line(&self) -> String {
         let applied = if self.applied.is_empty() { "none".to_string() } else { self.applied.join(" ") };
         let drifted: String = self.drifted.iter().map(|(ws, why)| format!("; {ws} pending: {why}")).collect();
-        format!("workspace template: {}; {applied} applied{drifted}", self.state)
+        let native = match &self.native {
+            serde_json::Value::String(s) => s.clone(),
+            v => {
+                let owned: Vec<&str> = v["owned"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+                if owned.is_empty() { "none".into() } else { owned.join(" ") }
+            }
+        };
+        let trip = if self.tripwire > 0 { format!("; tripwire {}", self.tripwire) } else { String::new() };
+        format!("workspace template: {}; {applied} applied{drifted}; native {native}{trip}", self.state)
     }
 }
 
@@ -525,13 +538,17 @@ exclusive-tiling:
         let text = status(&StatusView { exclusive_tiling: Some(t), ..v.clone() });
         assert!(text.contains("exclusive tiling: live; rule-floated T:2\n"), "{text}");
         assert!(!text.contains("workspace template"), "omitted when no template is configured");
-        let t = TemplateStatus { state: "inert".into(), applied: vec![], drifted: BTreeMap::new() };
-        assert!(status(&StatusView { workspace_template: Some(t), ..v.clone() }).contains("workspace template: inert; none applied\n"));
-        let t = TemplateStatus { state: "live".into(), applied: vec!["C".into(), "D".into()], drifted: BTreeMap::new() };
-        assert!(status(&StatusView { workspace_template: Some(t.clone()), ..v.clone() }).contains("workspace template: live; C D applied\n"));
+        let t = TemplateStatus { state: "inert".into(), applied: vec![], drifted: BTreeMap::new(), native: "unknown".into(), tripwire: 0 };
+        assert!(status(&StatusView { workspace_template: Some(t), ..v.clone() }).contains("workspace template: inert; none applied; native unknown\n"));
+        let t = TemplateStatus { state: "live".into(), applied: vec!["C".into(), "D".into()], drifted: BTreeMap::new(), native: "absent".into(), tripwire: 0 };
+        assert!(status(&StatusView { workspace_template: Some(t.clone()), ..v.clone() }).contains("workspace template: live; C D applied; native absent\n"));
         let drifted = BTreeMap::from([("C".to_string(), "tree drifted (IGCL: v_tiles wanted, h_tiles live)".to_string())]);
-        let text = status(&StatusView { workspace_template: Some(TemplateStatus { drifted, ..t }), ..v });
-        assert!(text.contains("workspace template: live; C D applied; C pending: tree drifted (IGCL: v_tiles wanted, h_tiles live)\n"), "{text}");
+        let text = status(&StatusView { workspace_template: Some(TemplateStatus { drifted, ..t.clone() }), ..v.clone() });
+        assert!(text.contains("workspace template: live; C D applied; C pending: tree drifted (IGCL: v_tiles wanted, h_tiles live); native absent\n"), "{text}");
+        // I.nat.cli.status: the owned workspaces, and the tripwire only when it fired.
+        let native = serde_json::json!({ "instance": "S1", "owned": ["C", "D"] });
+        let text = status(&StatusView { workspace_template: Some(TemplateStatus { native, tripwire: 2, ..t }), ..v });
+        assert!(text.contains("workspace template: live; C D applied; native C D; tripwire 2\n"), "{text}");
     }
 
     #[test]
