@@ -580,7 +580,8 @@ other AeroSpace build nothing changes.
   `--apply` instead of the rebuild recipe (V43), and saves the record after it succeeds. This covers the return to a
   matching monitor, which AeroSpace does not re-project by itself; (c) drift (V56, V57) is not judged; (d) `arrange`
   sends `--apply`; (e) a verify-only pass counts an owned, applying workspace with no record as a mismatch
-  (`workspace C template not applied`), so the one re-pass sends `--apply`. V52 and close pruning stay as they are.
+  (`workspace C template not applied`), so the one re-pass sends `--apply`; only when it has a tiled window, since
+  otherwise the re-pass sends nothing and saves no record (amended 2026-11-30, review). V52 and close pruning stay as they are.
 - V62 A failed `--apply` is not a pass error. It leaves no record, logs `template C: AeroSpace did not apply: <stderr>`,
   spends no re-pass, and the next trigger tries again (C30). Usual cause: an invisible window right after unlock.
 - V63 Tripwire, at the one place commands are sent. Before any `Flatten`, `Layout`, `LayoutKind`, `MoveWindow` or

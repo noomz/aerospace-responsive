@@ -284,8 +284,8 @@ fn mark_stuck(r: &Resolved, rebuilt: &[String], details: &[WinInfo], records: &m
 }
 
 /// V42, V56: in a verify-only pass a drifted tree is a mismatch, so the one re-pass rebuilds it.
-/// V61 e: so is an owned workspace with no record (unlock while it was elsewhere), so the re-pass
-/// sends `--apply`. A record that differs otherwise is a full pass's business.
+/// V61 e: so is an owned workspace with no record (unlock while it was elsewhere) that has a tiled
+/// window, so the re-pass sends `--apply`. A record that differs otherwise is a full pass's business.
 pub fn template_mismatches(
     r: &Resolved,
     s: &Snapshot,
@@ -298,7 +298,7 @@ pub fn template_mismatches(
         .into_iter()
         .filter_map(|b| match b.why {
             Some(template::Pending::TreeDrifted) => Some(format!("workspace {} tree drifted", b.workspace)),
-            Some(template::Pending::FirstRun) if owned.contains(&b.workspace) => Some(format!("workspace {} template not applied", b.workspace)),
+            Some(template::Pending::FirstRun) if owned.contains(&b.workspace) && !b.cmds.is_empty() => Some(format!("workspace {} template not applied", b.workspace)),
             _ => None,
         })
         .collect()
@@ -1478,6 +1478,21 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         assert!(template_mismatches(&r, &s, &BTreeSet::new(), &disk.records, &d, &owned).is_empty());
         disk.records.clear();
         assert_eq!(template_mismatches(&r, &s, &BTreeSet::new(), &disk.records, &d, &owned), ["workspace C template not applied"], "V61 e");
+    }
+
+    #[test]
+    fn v61_an_owned_workspace_with_only_floating_windows_is_no_verify_mismatch() {
+        let mut f = native_fake(2);
+        let mut disk = Disk::default();
+        ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
+        for w in &mut f.ws.iter_mut().find(|w| w.name == "C").unwrap().windows {
+            w.floating = true;
+        }
+        disk.records.clear();
+        let (r, owned) = (resolve(&tpl_cfg(""), &desk3(), None), f.guard.owned());
+        let (s, d) = (f.windows().unwrap(), f.window_details().unwrap());
+        assert!(r.applying(&s, &BTreeSet::new()).contains("C"), "still a template workspace with windows");
+        assert_eq!(template_mismatches(&r, &s, &BTreeSet::new(), &disk.records, &d, &owned), Vec::<String>::new(), "a re-pass would send no --apply, so it could never settle this");
     }
 
     #[test]
