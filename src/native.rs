@@ -366,13 +366,18 @@ impl Guard {
     pub fn owns(&mut self, t: &Template) -> bool {
         match self.synced.owned.get(&t.workspace) {
             None => false,
-            Some(o) if export(t).as_ref() == Ok(&o.template) => true,
+            Some(_) if self.holds(t) => true,
             Some(_) => {
                 crate::log!("workspace template: {} changed since AeroSpace took it; legacy path until the next sync", t.workspace);
                 self.disown(&t.workspace);
                 false
             }
         }
+    }
+
+    /// V60: AeroSpace holds `t` as it exports now; `owns` without dropping a stale entry.
+    pub fn holds(&self, t: &Template) -> bool {
+        self.synced.owned.get(&t.workspace).is_some_and(|o| export(t).as_ref() == Ok(&o.template))
     }
 
     /// V61: owned, and its template applies on the monitor the workspace is on now.

@@ -1266,7 +1266,9 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
                 })
                 .unwrap_or_default();
             let (pinned, g) = (self.persisted.pinned_names(), &self.aero.guard);
-            let views = template::view(&r.templates, &self.persisted.template_records, &pinned, &g.owned(), &|t| g.line(t, &pinned), &at, &ds, wins.as_deref().unwrap_or_default());
+            // V60: what AeroSpace holds as these templates export, so a candidate config is judged as itself.
+            let owned = r.templates.iter().map(|d| &d.template).filter(|t| g.holds(t)).map(|t| t.workspace.clone()).collect();
+            let views = template::view(&r.templates, &self.persisted.template_records, &pinned, &owned, &|t| g.line(t, &pinned), &at, &ds, wins.as_deref().unwrap_or_default());
             text.push_str(&render::workspace_template(&views, note.as_deref()));
             j["workspace_template"] = json!({ "state": state, "inert": self.inert, "workspaces": views });
         }
@@ -3021,6 +3023,21 @@ mod tests {
         w.queue_drained();
         assert!(!w.aero.log.is_empty() && w.aero.guard.tripped == 0, "{:?}", w.aero.log);
         assert_eq!(root_axis(&w.aero.tree("C")), Some(Axis::V), "rebuilt to the new template, not AeroSpace's h projection");
+    }
+
+    #[test]
+    fn v60_explain_config_judges_drift_with_the_candidates_ownership() {
+        let (mut w, d) = native_built();
+        w.aero.add_window("C", 49, "msgr", "Messenger", false);
+        w.handle(moved(49, "C", None, "msgr"));
+        w.queue_drained(); // AeroSpace placed it; the record follows
+        // Hand-rearranged: IGCL out of its v-stack, Messenger alone in it (B10).
+        w.aero.set_tree("C", &Tree::Split(Axis::H, vec![Tree::Win(44), Tree::Win(10), Tree::Split(Axis::V, vec![Tree::Win(49)])]), 10);
+        let cand = d.path().join("cand.toml");
+        std::fs::write(&cand, format!("{EXAMPLE}{}", tpl_any().replace("root = \"h\"", "when = { external = true }\nroot = \"h\""))).unwrap();
+        let ex = ask(&mut w, Request::Explain { config: Some(cand) });
+        assert!(ex.text.contains("native: not exported"), "{}", ex.text);
+        assert!(ex.text.contains("record: pending: tree drifted"), "not owned under the candidate, so drift counts: {}", ex.text);
     }
 
     #[test]
