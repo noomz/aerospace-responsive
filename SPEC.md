@@ -568,7 +568,7 @@ other AeroSpace build nothing changes.
   the next pass probes again. `Absent` sends no template command until the next edge.
 - V59 Sync = converge (desired vs stored, like placement). In each full pass, after placement and converge, before
   the template step (V44), or right after an empty snapshot, which still syncs so AeroSpace holds the templates
-  before the first window lands (amended 2026-11-30, review): one probe read, then a pure `plan_sync(wanted, stored) -> Vec<Push>`. Wanted = every
+  before the first window lands (amended 2026-11-30, review): one probe read, then a pure `plan_sync(wanted, stored) -> Plan { pushes, exhausted }`. Wanted = every
   effective template that exports (C29) and is not pinned, with `root` + `monitor`; plus a `null` root for each
   workspace AeroSpace stores a non-null root for that is not wanted (template removed, pinned, not exported). Equal
   stored template → no push. Otherwise generation = stored + 1 (0 when none). A stored generation of `u64::MAX` has
