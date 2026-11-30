@@ -704,11 +704,12 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
 
     /// V59: a sync outside a pass (`pin`), so AeroSpace stops projecting a pinned workspace now.
     /// Observe pushes nothing (V65); after an Absent probe nothing is asked until the next edge.
-    fn sync_now(&mut self) {
+    /// Err = no sync ran, or AeroSpace's store did not answer: what it holds is not known.
+    fn sync_now(&mut self) -> Result<(), String> {
         if self.observe || self.aero.guard.synced.support == native::Native::Absent {
-            return;
+            return Ok(());
         }
-        let Ok(ds) = self.world() else { return };
+        let ds = self.world()?;
         let r = rules::resolve(&self.config, &ds, self.persisted.lock.as_deref());
         let wanted = native::wanted(r.templates.iter().map(|d| &d.template), &self.persisted.pinned_names());
         let mut executed = vec![];
@@ -723,6 +724,10 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         let applies_on = r.templates.iter().map(|d| (d.template.workspace.clone(), d.monitors.clone())).collect();
         self.aero.guard.adopt(synced, applies_on);
         self.warn_native();
+        match self.aero.guard.synced.support {
+            native::Native::Unknown => Err("its template store did not answer".into()),
+            _ => Ok(()),
+        }
     }
 
     /// V56: one warning per record marked stuck, kept (with its `since`) exactly as long as the mark.
@@ -1379,8 +1384,19 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         self.persisted.pin(Pin { workspace: ws.clone(), cg_id: d.screen.cg_id, monitor_name: d.aero_name.clone() });
         self.save_state();
         self.aero.guard.disown(&ws); // V46: pin is the opt-out from AeroSpace's template too
-        self.sync_now();
-        Ok(Response::ok(format!("pinned {ws} on {}\n", d.aero_name), Value::Null))
+        let text = format!("pinned {ws} on {}\n", d.aero_name);
+        // V59: the local pin stands either way; say when AeroSpace may keep arranging it.
+        let result = self.sync_now();
+        let synced = &self.aero.guard.synced;
+        let kept = match result {
+            Err(e) => Some(format!("AeroSpace may still hold {ws}'s template: {e}")),
+            Ok(()) if synced.exhausted.contains(&ws) => Some(format!("AeroSpace still holds {ws}'s template: its generation is exhausted")),
+            Ok(()) => synced.refused.get(&ws).map(|e| format!("AeroSpace still holds {ws}'s template: {e}")),
+        };
+        Ok(match kept {
+            None => Response::ok(text, Value::Null),
+            Some(why) => Response { exit: 4, text: format!("{text}{why}; the next pass clears it\n"), json: Value::Null },
+        })
     }
 
     fn unpin(&mut self, ws: Option<String>, all: bool) -> Result<Response, String> {
@@ -2986,6 +3002,22 @@ mod tests {
         w.tick(later());
         assert!(matches!(&w.aero.log[..], [Cmd::PushTemplate { payload, .. }, Cmd::ApplyTemplate { .. }] if payload.root.is_some() && payload.generation == 2), "{:?}", w.aero.log);
         assert!(ask(&mut w, Request::Explain { config: None }).text.contains("native: owned (generation 2)\n"));
+    }
+
+    #[test]
+    fn v59_pin_saves_the_pin_but_says_so_when_aerospace_keeps_the_template() {
+        let (mut w, _d) = native_built();
+        w.aero.refuse_templates = Some("Stale template generation 1".into());
+        let r = ask(&mut w, Request::Pin { workspace: Some("C".into()) });
+        assert_ne!(r.exit, 0, "{}", r.text);
+        assert!(r.text.starts_with("pinned C on "), "the local pin is saved: {}", r.text);
+        assert!(r.text.contains("AeroSpace still holds C's template: Stale template generation 1"), "{}", r.text);
+        assert!(w.persisted.pins.iter().any(|p| p.workspace == "C"));
+        let (mut w, _d) = native_built();
+        w.aero.fail_templates = true;
+        let r = ask(&mut w, Request::Pin { workspace: Some("C".into()) });
+        assert_ne!(r.exit, 0, "{}", r.text);
+        assert!(r.text.contains("AeroSpace may still hold C's template: its template store did not answer"), "{}", r.text);
     }
 
     #[test]
