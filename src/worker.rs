@@ -505,8 +505,9 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
             crate::log!("pin cleared (workspace empty): {}", cleared.join(" "));
             self.save_state();
             // V59: this pass synced with the old pins; AeroSpace needs the template back before
-            // the next window lands.
-            if let Err(e) = self.sync_now() {
+            // the next window lands. A display change stops it: the profile it pushes is stale.
+            let abort = self.abort.clone();
+            if let Err(e) = self.sync_now(&abort) {
                 crate::log!("workspace template: sync after the pin cleared failed; the next pass tries again: {e}");
             }
         }
@@ -707,10 +708,10 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         }
     }
 
-    /// V59: a sync outside a pass (`pin`), so AeroSpace stops projecting a pinned workspace now.
+    /// V59: a sync outside a pass (`pin`, or a pin that expired), so AeroSpace follows the pins now.
     /// Observe pushes nothing (V65); after an Absent probe nothing is asked until the next edge.
     /// Err = no sync ran, or AeroSpace's store did not answer: what it holds is not known.
-    fn sync_now(&mut self) -> Result<(), String> {
+    fn sync_now(&mut self, abort: &AtomicBool) -> Result<(), String> {
         if self.observe || self.aero.guard.synced.support == native::Native::Absent {
             return Ok(());
         }
@@ -718,8 +719,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         let r = rules::resolve(&self.config, &ds, self.persisted.lock.as_deref());
         let wanted = native::wanted(r.templates.iter().map(|d| &d.template), &self.persisted.pinned_names());
         let mut executed = vec![];
-        // A pin is the user's, not a pass's: a display change does not stop its clear.
-        let synced = pass::sync(&mut self.aero, &wanted, &AtomicBool::new(false), &mut executed);
+        let synced = pass::sync(&mut self.aero, &wanted, abort, &mut executed);
         for e in &executed {
             match &e.error {
                 None => crate::log!("  {}  ({} ms)", e.cmd, e.ms),
@@ -1385,7 +1385,8 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         self.aero.guard.disown(&ws); // V46: pin is the opt-out from AeroSpace's template too
         let text = format!("pinned {ws} on {}\n", d.aero_name);
         // V59: the local pin stands either way; say when AeroSpace may keep arranging it.
-        let result = self.sync_now();
+        // A pin is the user's, not a pass's: a display change does not stop its clear.
+        let result = self.sync_now(&AtomicBool::new(false));
         let synced = &self.aero.guard.synced;
         let kept = match result {
             Err(e) => Some(format!("AeroSpace may still hold {ws}'s template: {e}; the next pass tries again")),
@@ -3080,6 +3081,34 @@ mod tests {
         assert!(w.persisted.pins.is_empty(), "the pin expired");
         assert!(w.aero.log.iter().any(|c| matches!(c, Cmd::PushTemplate { ws, payload } if ws == "C" && payload.root.is_some())), "AeroSpace holds it before the next window: {:?}", w.aero.log);
         assert!(w.aero.guard.owned().contains("C"));
+    }
+
+    /// Codex review: a display change during the sync after an automatic expiry stops its push;
+    /// only an explicit pin request ignores the abort flag.
+    #[test]
+    fn v59_a_pin_that_expires_honours_a_display_abort_but_an_explicit_pin_does_not() {
+        let (mut w, _d) = native_built();
+        w.abort.store(true, Ordering::SeqCst);
+        assert_eq!(ask(&mut w, Request::Pin { workspace: Some("C".into()) }).exit, 0);
+        assert!(w.aero.log.iter().any(|c| matches!(c, Cmd::PushTemplate { ws, .. } if ws == "C")), "the user's pin clears anyway: {:?}", w.aero.log);
+        for id in [44, 10] {
+            w.aero.close_window(id);
+        }
+        // The pass's gate reads the screens twice; the display changes on the next read, the sync's.
+        let (abort, mut reads) = (w.abort.clone(), 0);
+        w.screens = Box::new(move || {
+            reads += 1;
+            if reads > 2 {
+                abort.store(true, Ordering::SeqCst);
+            }
+            desk3().into_iter().map(|d| d.screen).collect()
+        });
+        w.aero.log.clear();
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(w.persisted.pins.is_empty(), "the pass ran and the pin expired");
+        assert!(!w.aero.log.iter().any(|c| matches!(c, Cmd::PushTemplate { .. })), "the stale profile pushes nothing: {:?}", w.aero.log);
+        assert!(!w.aero.guard.owned().contains("C"));
     }
 
     #[test]
