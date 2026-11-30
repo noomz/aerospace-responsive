@@ -421,6 +421,22 @@ pub fn sync(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, abort: &At
     }
 }
 
+/// V59: the pass's sync, adopted by the guard; returns the owned workspaces. No probe once one
+/// said Absent (V58), until an AeroSocket edge resets the guard.
+fn sync_step(aero: &mut dyn Aero, r: &Resolved, pinned: &BTreeSet<String>, abort: &AtomicBool, executed: &mut Vec<Executed>) -> BTreeSet<String> {
+    match aero.guard().map(|g| g.synced.support.clone()) {
+        Some(support) if support != Native::Absent => {
+            let wanted = native::wanted(r.templates.iter().map(|d| &d.template), pinned);
+            let synced = sync(aero, &wanted, abort, executed);
+            let applies_on = r.templates.iter().map(|d| (d.template.workspace.clone(), d.monitors.clone())).collect();
+            let g = aero.guard().expect("checked above");
+            g.adopt(synced, applies_on);
+            g.owned()
+        }
+        _ => BTreeSet::new(),
+    }
+}
+
 /// `mem` = persisted memory (`None` = no converge and no template rebuild at all); `live` = the
 /// rule gets window events. While inert only removals converge (C3, V20).
 pub fn run_pass(
@@ -437,6 +453,9 @@ pub fn run_pass(
 
     let s0 = aero.windows()?; // 1. SNAPSHOT
     if s0.windows.is_empty() {
+        // V59: AeroSpace needs the templates before the first window lands, and a removed one
+        // must go even while nothing is open.
+        sync_step(aero, r, pinned, abort, &mut rep.executed);
         rep.empty_snapshot = true;
         return Ok(rep);
     }
@@ -491,19 +510,8 @@ pub fn run_pass(
     // from what converge left, not from before it.
     let s_layout = if rep.converged.is_empty() { s1.clone() } else { aero.windows()? };
 
-    // 3c'. NATIVE SYNC (V59): before the template step, so it knows what AeroSpace owns. No probe
-    // once one said Absent (V58), until an AeroSocket edge resets the guard.
-    let owned = match aero.guard().map(|g| g.synced.support.clone()) {
-        Some(support) if support != Native::Absent => {
-            let wanted = native::wanted(r.templates.iter().map(|d| &d.template), pinned);
-            let synced = sync(aero, &wanted, abort, &mut rep.executed);
-            let applies_on = r.templates.iter().map(|d| (d.template.workspace.clone(), d.monitors.clone())).collect();
-            let g = aero.guard().expect("checked above");
-            g.adopt(synced, applies_on);
-            g.owned()
-        }
-        _ => BTreeSet::new(),
-    };
+    // 3c'. NATIVE SYNC (V59): before the template step, so it knows what AeroSpace owns.
+    let owned = sync_step(aero, r, pinned, abort, &mut rep.executed);
     if abort.load(Ordering::SeqCst) {
         rep.aborted = true;
         return Ok(rep);
@@ -1434,6 +1442,18 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         assert_eq!(f.guard.owned(), BTreeSet::from(["D".to_string()]), "{:?}", f.log);
         assert_eq!(f.guard.synced.exhausted, BTreeSet::from(["C".to_string()]));
         assert!(f.log.iter().all(|c| !matches!(c, Cmd::PushTemplate { ws, .. } if ws == "C")), "no push that cannot succeed: {:?}", f.log);
+    }
+
+    #[test]
+    fn v59_an_empty_snapshot_still_syncs_so_the_first_window_lands_in_the_template() {
+        let mut f = native::Guarded::new(FakeAero::new(&desk3(), &[("C", 2, true, 0, Axis::H)], "C").with_native("S1"));
+        let rep = ok_pass(&mut f, &tpl_cfg(""), &mut Disk::default(), &[]);
+        assert!(rep.empty_snapshot);
+        assert!(matches!(&f.log[..], [Cmd::PushTemplate { ws, payload }] if ws == "C" && payload.root.is_some()), "{:?}", f.log);
+        assert!(f.guard.owned().contains("C"));
+        f.log.clear();
+        ok_pass(&mut f, &parse("").unwrap().config, &mut Disk::default(), &[]);
+        assert!(matches!(&f.log[..], [Cmd::PushTemplate { ws, payload }] if ws == "C" && payload.root.is_none()), "a removed template is cleared: {:?}", f.log);
     }
 
     #[test]
