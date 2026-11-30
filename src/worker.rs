@@ -6,6 +6,7 @@ use crate::config::{self, Config};
 use crate::display::{Display, Screen};
 use crate::gaps;
 use crate::ipc::{Request, Response};
+use crate::native;
 use crate::paths;
 use crate::pass::{self, PassReport};
 use crate::render::{self, LastPass, MonitorView, PinView, StatusView, TemplateStatus, TilingStatus};
@@ -81,7 +82,8 @@ struct Pending {
 }
 
 pub struct Worker<A: Aero, S: FnMut() -> Vec<Screen>> {
-    aero: A,
+    /// AeroSpace behind the template store's guard, which every command passes (V63).
+    aero: native::Guarded<A>,
     screens: S,
     config_path: PathBuf,
     state_path: PathBuf,
@@ -152,7 +154,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         let tiling_on_disk = persisted.exclusive_tiling.clone();
         let templates_on_disk = persisted.template_records.clone();
         let mut w = Worker {
-            aero,
+            aero: native::Guarded::new(aero),
             screens,
             config_path,
             state_path,
@@ -303,6 +305,10 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
 
     fn aero_socket(&mut self, up: bool) {
         let came_back = up && !self.aero_up;
+        if up != self.aero_up {
+            self.aero.guard.reset(); // V58: a new server run may be another build
+            self.warn_native();
+        }
         self.aero_up = up;
         // V51: window ids restart with the server, so every record is void. Only on the edge:
         // the watcher also reports a socket that was already up when the daemon started.
@@ -322,7 +328,9 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
 
     fn fire(&mut self) {
         let p = self.pending.take().expect("fire only with a pending run");
-        self.backstop = None; // any pass satisfies the backstop
+        if p.full {
+            self.backstop = None; // a verify-only pass never syncs templates (V59)
+        }
         if !self.aero_up {
             crate::log!("pass skipped: AeroSpace is not running");
             return reply_all(p.waiters, Response::err("AeroSpace is not running"));
@@ -374,6 +382,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         };
         let mem = pass::Memory { tiling: &mut self.persisted.exclusive_tiling, templates: &mut self.persisted.template_records, save: &mut save };
         let result = pass::run_pass(&mut self.aero, &r, &ds, &pinned, &self.abort, Some(mem), live);
+        self.warn_native();
         if self.persisted.exclusive_tiling != before {
             self.save_state(); // also after an error: memory follows each executed command
         }
@@ -497,6 +506,12 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         if !cleared.is_empty() {
             crate::log!("pin cleared (workspace empty): {}", cleared.join(" "));
             self.save_state();
+            // V59: this pass synced with the old pins; AeroSpace needs the template back before
+            // the next window lands. A display change stops it: the profile it pushes is stale.
+            let abort = self.abort.clone();
+            if let Err(e) = self.sync_now(&abort) {
+                crate::log!("workspace template: sync after the pin cleared failed; the next pass tries again: {e}");
+            }
         }
         for (ws, err) in &rep.refused {
             let (key, msg) = (format!("refused:{ws}"), format!("move of workspace {ws} was refused: {err}"));
@@ -538,12 +553,12 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
             }
             Ok(s) => {
                 let mut m = pass::diff(r, &s, pinned, &BTreeSet::new());
-                // V42, V56: drift is a mismatch here. Only an applying template with a record can
-                // drift, so other verifies (one per new window) make no extra read.
-                let records = &self.persisted.template_records;
-                if r.applying(&s, pinned).iter().any(|ws| records.contains_key(ws)) {
+                // V42, V56: drift is a mismatch here, and V61 e an owned workspace with no record.
+                // Only those can be, so other verifies (one per new window) make no extra read.
+                let (records, owned) = (&self.persisted.template_records, self.aero.guard.owned());
+                if r.applying(&s, pinned).iter().any(|ws| records.contains_key(ws) || owned.contains(ws)) {
                     match self.aero.window_details() {
-                        Ok(d) => m.extend(pass::drift_mismatches(r, &s, pinned, &self.persisted.template_records, &d)),
+                        Ok(d) => m.extend(pass::template_mismatches(r, &s, pinned, &self.persisted.template_records, &d, &owned)),
                         Err(e) => crate::log!("verify: window read failed: {e:#}"),
                     }
                 }
@@ -680,6 +695,45 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
     fn set_config_warnings(&mut self, fresh: Vec<(String, String)>) {
         for m in self.warnings.replace(Class::Config, fresh) {
             crate::log!("warning: {m}");
+        }
+    }
+
+    /// V59, V60: one warning per template AeroSpace refused twice or holds at an exhausted
+    /// generation, replaced by every sync.
+    fn warn_native(&mut self) {
+        let synced = &self.aero.guard.synced;
+        let refused = synced.refused.iter().map(|(ws, e)| (format!("refused-template:{ws}"), format!("template {ws}: AeroSpace refused it: {e}")));
+        let exhausted = synced.exhausted.iter().map(|ws| (format!("exhausted-template:{ws}"), format!("template {ws}: AeroSpace's template generation is exhausted; legacy path")));
+        let fresh = refused.chain(exhausted).collect();
+        for m in self.warnings.replace(Class::Native, fresh) {
+            crate::log!("warning: {m}");
+        }
+    }
+
+    /// V59: a sync outside a pass (`pin`, or a pin that expired), so AeroSpace follows the pins now.
+    /// Observe pushes nothing (V65); after an Absent probe nothing is asked until the next edge.
+    /// Err = no sync ran, or AeroSpace's store did not answer: what it holds is not known.
+    fn sync_now(&mut self, abort: &AtomicBool) -> Result<(), String> {
+        if self.observe || self.aero.guard.synced.support == native::Native::Absent {
+            return Ok(());
+        }
+        let ds = self.world()?;
+        let r = rules::resolve(&self.config, &ds, self.persisted.lock.as_deref());
+        let wanted = native::wanted(r.templates.iter().map(|d| &d.template), &self.persisted.pinned_names());
+        let mut executed = vec![];
+        let synced = pass::sync(&mut self.aero, &wanted, abort, &mut executed);
+        for e in &executed {
+            match &e.error {
+                None => crate::log!("  {}  ({} ms)", e.cmd, e.ms),
+                Some(err) => crate::log!("  {}  ({} ms) -> FAILED: {err}", e.cmd, e.ms),
+            }
+        }
+        let applies_on = r.templates.iter().map(|d| (d.template.workspace.clone(), d.monitors.clone())).collect();
+        self.aero.guard.adopt(synced, applies_on);
+        self.warn_native();
+        match self.aero.guard.synced.support {
+            native::Native::Unknown => Err("its template store did not answer".into()),
+            _ => Ok(()),
         }
     }
 
@@ -913,27 +967,35 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
 
     /// V40 (b), V45, V47: every queued window event is judged; now each workspace an arrival
     /// landed on rebuilds once, if its template applies and an arrived window is still tiled
-    /// there. One read of the monitors' windows, one of window details. Never debounced.
+    /// there. V61 a: an arrival on an owned, applying workspace is AeroSpace's and costs no read.
+    /// Never debounced.
     pub fn queue_drained(&mut self) {
         let arrivals = std::mem::take(&mut self.arrivals);
         // Before the first gated pass, that pass decides (V40 a).
         let (false, Some(ds), true) = (arrivals.is_empty(), self.last_ds.clone(), self.aero_up) else { return };
         let r = rules::resolve(&self.config, &ds, self.persisted.lock.as_deref());
-        if !r.templates.iter().any(|d| arrivals.contains_key(&d.template.workspace)) {
-            return; // no read for a workspace without a template
+        let guard = &self.aero.guard;
+        let legacy: Vec<template::Template> = r
+            .templates
+            .iter()
+            .map(|d| &d.template)
+            .filter(|t| arrivals.contains_key(&t.workspace) && !(guard.holds(t) && guard.owns_applying(&t.workspace)))
+            .cloned()
+            .collect();
+        if legacy.is_empty() {
+            return; // no read: no template here, or AeroSpace placed every arrival
         }
         let (s, details) = match (self.aero.windows(), self.aero.window_details()) {
             (Ok(s), Ok(d)) => (s, d),
             (Err(e), _) | (_, Err(e)) => return crate::log!("workspace template: window read failed; the next pass decides: {e:#}"),
         };
         let applying = r.applying(&s, &self.persisted.pinned_names());
-        let due = r.templates.iter().map(|d| &d.template).filter(|t| {
-            applying.contains(&t.workspace)
-                && arrivals.get(&t.workspace).is_some_and(|ids| details.iter().any(|w| ids.contains(&w.id) && w.workspace == t.workspace && w.tiled()))
-        });
-        let due: Vec<template::Template> = due.cloned().collect();
-        for t in &due {
-            let _ = self.rebuild(t, &details, "window arrived");
+        for t in &legacy {
+            let due = applying.contains(&t.workspace)
+                && arrivals.get(&t.workspace).is_some_and(|ids| details.iter().any(|w| ids.contains(&w.id) && w.workspace == t.workspace && w.tiled()));
+            if due && !self.aero.guard.owns(t) {
+                let _ = self.rebuild(t, &details, "window arrived");
+            }
         }
     }
 
@@ -942,7 +1004,8 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
     /// not wait for an unrelated trigger. Observe logs, records in-process (V49). Ok = the
     /// commands that ran (none: no tiled window); Err = why it did not finish.
     fn rebuild(&mut self, t: &template::Template, details: &[WinInfo], why: &str) -> Result<Vec<Cmd>, String> {
-        let b = pass::Rebuild::of(t, details, &self.persisted.template_records);
+        let owned = self.aero.guard.owns(t);
+        let b = pass::Rebuild::of(t, details, &self.persisted.template_records, owned);
         let cmds = b.cmds.clone();
         let result = if self.observe {
             for c in &cmds {
@@ -960,6 +1023,19 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
                 }
             };
             let mut executed = vec![];
+            if owned {
+                // V61 d, V62: one --apply; a refusal says why and arms nothing.
+                let applied = pass::run_apply(&mut self.aero, b, &mut self.persisted.template_records, &mut save, &mut executed);
+                return match (applied, cmds.is_empty()) {
+                    (_, true) => Ok(vec![]),
+                    (true, false) => {
+                        crate::log!("  {}  ({} ms)", executed[0].cmd, executed[0].ms);
+                        crate::log!("workspace template: {} applied by AeroSpace ({why})", t.workspace);
+                        Ok(cmds)
+                    }
+                    (false, false) => Err(format!("{}: AeroSpace did not apply: {}", t.workspace, executed.last().and_then(|e| e.error.clone()).unwrap_or_default())),
+                };
+            }
             let r = pass::run_rebuild(&mut self.aero, b, &mut self.persisted.template_records, &mut save, &self.abort, &mut executed);
             for e in &executed {
                 crate::log!("  {}  ({} ms)", e.cmd, e.ms);
@@ -982,10 +1058,21 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
 
     /// `reconcile --dry-run` and observe: the commands a full pass would issue now, and the
     /// template rebuilds among them.
+    /// I.nat.cli.dryrun: the sync's pushes come first, and each template they leave owned
+    /// rebuilds with one `--apply`. Observe lists the pushes but owns nothing (V65).
     fn predict(&mut self, r: &Resolved, ds: &[Display], pinned: &BTreeSet<String>, plans: &[Plan]) -> anyhow::Result<(Vec<Cmd>, Vec<pass::Rebuild>)> {
         let s = self.aero.windows()?;
         let details = if r.templates.is_empty() { vec![] } else { self.aero.window_details()? };
-        Ok(pass::dry_run(r, &s, ds, pinned, plans, &self.persisted.template_records, &details))
+        let (mut pushes, mut owned) = (vec![], BTreeSet::new());
+        if self.aero.guard.synced.support != native::Native::Absent
+            && let native::Probe::Present(listing) = self.aero.templates()
+        {
+            let wanted = native::wanted(r.templates.iter().map(|d| &d.template), pinned);
+            let plan = native::plan_sync(&wanted, &listing);
+            pushes = plan.pushes.into_iter().map(Cmd::from).collect();
+            owned = if self.observe { BTreeSet::new() } else { wanted.into_keys().filter(|ws| !plan.exhausted.contains(ws)).collect() };
+        }
+        Ok(pass::dry_run(r, &s, ds, pinned, plans, &self.persisted.template_records, &details, &pushes, &owned))
     }
 
     /// The converge plans a pass would run now, against a fresh window read: while inert only
@@ -1167,7 +1254,10 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let views = template::view(&r.templates, &self.persisted.template_records, &self.persisted.pinned_names(), &at, &ds, wins.as_deref().unwrap_or_default());
+            let (pinned, g) = (self.persisted.pinned_names(), &self.aero.guard);
+            // V60: what AeroSpace holds as these templates export, so a candidate config is judged as itself.
+            let owned = r.templates.iter().map(|d| &d.template).filter(|t| g.holds(t)).map(|t| t.workspace.clone()).collect();
+            let views = template::view(&r.templates, &self.persisted.template_records, &pinned, &owned, &|t| g.line(t, &pinned), &at, &ds, wins.as_deref().unwrap_or_default());
             text.push_str(&render::workspace_template(&views, note.as_deref()));
             j["workspace_template"] = json!({ "state": state, "inert": self.inert, "workspaces": views });
         }
@@ -1230,6 +1320,8 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
                 state: if self.sub.is_some() { "live" } else { "inert" }.into(),
                 applied: self.persisted.template_records.keys().cloned().collect(),
                 drifted,
+                native: self.aero.guard.status(),
+                tripwire: self.aero.guard.tripped,
             }),
         };
         let mut resp = Response::ok(render::status(&view), json!(view));
@@ -1249,7 +1341,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         let (Ok(s), Ok(details)) = (self.aero.windows(), self.aero.window_details()) else {
             return BTreeMap::new();
         };
-        pass::plan_rebuilds(r, &s, &self.persisted.pinned_names(), &self.persisted.template_records, &details)
+        pass::plan_rebuilds(r, &s, &self.persisted.pinned_names(), &self.persisted.template_records, &details, &self.aero.guard.owned())
             .into_iter()
             .filter_map(|b| (b.why == Some(template::Pending::TreeDrifted)).then(|| (b.workspace, template::reason(template::Pending::TreeDrifted, b.drift.as_ref()))))
             .collect()
@@ -1292,7 +1384,21 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         let d = self.world()?.into_iter().find(|d| d.aero_id == m).ok_or("the workspace's monitor vanished")?;
         self.persisted.pin(Pin { workspace: ws.clone(), cg_id: d.screen.cg_id, monitor_name: d.aero_name.clone() });
         self.save_state();
-        Ok(Response::ok(format!("pinned {ws} on {}\n", d.aero_name), Value::Null))
+        self.aero.guard.disown(&ws); // V46: pin is the opt-out from AeroSpace's template too
+        let text = format!("pinned {ws} on {}\n", d.aero_name);
+        // V59: the local pin stands either way; say when AeroSpace may keep arranging it.
+        // A pin is the user's, not a pass's: a display change does not stop its clear.
+        let result = self.sync_now(&AtomicBool::new(false));
+        let synced = &self.aero.guard.synced;
+        let kept = match result {
+            Err(e) => Some(format!("AeroSpace may still hold {ws}'s template: {e}; the next pass tries again")),
+            Ok(()) if synced.exhausted.contains(&ws) => Some(format!("AeroSpace still holds {ws}'s template: its generation is exhausted")),
+            Ok(()) => synced.refused.get(&ws).map(|e| format!("AeroSpace still holds {ws}'s template: {e}; the next pass tries again")),
+        };
+        Ok(match kept {
+            None => Response::ok(text, Value::Null),
+            Some(why) => Response { exit: 4, text: format!("{text}{why}\n"), json: Value::Null },
+        })
     }
 
     fn unpin(&mut self, ws: Option<String>, all: bool) -> Result<Response, String> {
@@ -1337,7 +1443,9 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         }
         let t = d.template.clone();
         let details = self.aero.window_details().map_err(fmt_err)?;
-        let planned = pass::Rebuild::of(&t, &details, &self.persisted.template_records).cmds;
+        // `holds`: a preview must not evict the cached entry; `rebuild` evicts when it runs (V60).
+        let owned = self.aero.guard.holds(&t);
+        let planned = pass::Rebuild::of(&t, &details, &self.persisted.template_records, owned).cmds;
         // No tiled window: nothing to build, and the record stays (V41: an empty workspace keeps it).
         let cmds = if dry_run || planned.is_empty() || self.observe {
             if self.observe && !dry_run && !planned.is_empty() {
@@ -1410,6 +1518,7 @@ mod tests {
     use crate::config::Axis;
     use crate::template::Tree;
     use crate::testutil::{FakeAero, desk3};
+    use crate::state::TemplateRecords;
     use std::sync::mpsc;
 
     type TestWorker = Worker<FakeAero, Box<dyn FnMut() -> Vec<Screen>>>;
@@ -1915,7 +2024,7 @@ mod tests {
         let saved = Persisted::load(&d.path().join("state.json"));
         assert!(saved.exclusive_tiling.records.contains_key("T"));
         // You tile it back by hand; the daemon restarts with the same rule.
-        let mut fake = std::mem::replace(&mut w.aero, docked());
+        let mut fake = std::mem::replace(&mut w.aero.inner, docked());
         fake.run(&Cmd::Tile { id: 105 }).unwrap();
         fake.log.clear();
         let mut w2 = Worker::new(fake, all_screens(), d.path().join("cfg.toml"), d.path().join("state.json"), true, false);
@@ -2214,6 +2323,15 @@ mod tests {
     }
 
     #[test]
+    fn a_verify_before_the_backstop_keeps_it_armed() {
+        let (mut w, _d) = worker_with(docked(), all_screens(), false);
+        w.handle(Msg::AeroSocket(true));
+        w.handle(Msg::Window(WindowEvent::WindowDetected {}));
+        w.fire();
+        assert!(w.backstop.is_some(), "only a full pass satisfies the backstop");
+    }
+
+    #[test]
     fn restore_does_not_switch_other_monitors_after_a_clean_pass() {
         let (mut w, _d) = worker(docked());
         w.handle(Msg::Trigger(Trigger::Display));
@@ -2365,16 +2483,16 @@ mod tests {
         let drift = &ex.json["workspace_template"]["workspaces"][0]["drift"];
         assert_eq!((drift["id"].as_u64(), drift["want"].as_str(), drift["have"].as_str()), (Some(10), Some("v_tiles"), Some("h_tiles")));
         let st = ask(&mut w, Request::Status);
-        assert!(st.text.contains(&format!("workspace template: live; C applied; C pending: {why}\n")), "{}", st.text);
+        assert!(st.text.contains(&format!("workspace template: live; C applied; C pending: {why}; native absent\n")), "{}", st.text);
         assert_eq!(st.json["workspace_template"]["drifted"]["C"], why);
         assert!(w.aero.log.is_empty(), "reads only: {:?}", w.aero.log);
         // A failed read drops the clause; status still answers.
         w.aero.fail_windows = true;
-        assert!(ask(&mut w, Request::Status).text.contains("workspace template: live; C applied\n"));
+        assert!(ask(&mut w, Request::Status).text.contains("workspace template: live; C applied; native absent\n"));
         w.aero.fail_windows = false;
         // Stuck: the pass would not rebuild, so no surface says pending (one owner, `judge`).
         w.persisted.template_records.get_mut("C").unwrap().stuck = true;
-        assert!(ask(&mut w, Request::Status).text.contains("workspace template: live; C applied\n"));
+        assert!(ask(&mut w, Request::Status).text.contains("workspace template: live; C applied; native absent\n"));
         assert!(ask(&mut w, Request::Explain { config: None }).text.contains("record: up to date\n"));
         assert!(!ask(&mut w, Request::Reconcile { dry_run: true, config: None }).text.contains("workspace-template rebuild"));
         w.persisted.template_records.get_mut("C").unwrap().stuck = false;
@@ -2456,6 +2574,9 @@ mod tests {
         }
         fn window_details(&mut self) -> anyhow::Result<Vec<WinInfo>> {
             self.f.window_details()
+        }
+        fn templates(&mut self) -> crate::native::Probe {
+            self.f.templates()
         }
         fn run(&mut self, cmd: &Cmd) -> Result<(), String> {
             self.log.lock().unwrap().push(cmd.clone());
@@ -2675,16 +2796,16 @@ mod tests {
         assert!(ex.text.contains("workspace-template:\n  C    root h   [top-level #1]   on LEN T23i-10 (1): applies\n"), "{}", ex.text);
         assert!(ex.text.contains("record: pending: first run"), "{}", ex.text);
         assert_eq!(ex.json["workspace_template"]["workspaces"][0]["tree"][0]["windows"][0]["id"], 44);
-        assert!(ask(&mut w, Request::Status).text.contains("workspace template: live; none applied\n"));
+        assert!(ask(&mut w, Request::Status).text.contains("workspace template: live; none applied; native unknown\n"), "no pass has probed yet");
         assert!(w.aero.log.is_empty(), "reads only: {:?}", w.aero.log);
         w.handle(Msg::Trigger(Trigger::Display));
         w.tick(later());
         assert_eq!(flattens(&w.aero.log), 1, "the pass rebuilt as predicted: {:?}", w.aero.log);
-        assert!(ask(&mut w, Request::Status).text.contains("workspace template: live; C applied\n"));
+        assert!(ask(&mut w, Request::Status).text.contains("workspace template: live; C applied; native absent\n"));
         assert!(!ask(&mut w, Request::Reconcile { dry_run: true, config: None }).text.contains("workspace-template rebuild"));
         assert!(ask(&mut w, Request::Explain { config: None }).text.contains("record: up to date"));
         exit(&mut w, 2);
-        assert!(ask(&mut w, Request::Status).text.contains("workspace template: inert; C applied\n"));
+        assert!(ask(&mut w, Request::Status).text.contains("workspace template: inert; C applied; native absent\n"));
         // `C` on the built-in, placed on monitor 3 by the example: explain judges `when` where the
         // pass will, after placement (V42), and agrees with dry-run.
         let (mut w, _d) = tpl_worker("");
@@ -2717,5 +2838,391 @@ mod tests {
         assert!(w.aero.log.iter().all(|c| !matches!(c, Cmd::Flatten { .. })), "{:?}", w.aero.log);
         assert!(w.persisted.template_records.contains_key("C"), "taken as done in-process");
         assert_eq!(Persisted::load(&d.path().join("state.json")).template_records["C"], old);
+    }
+
+    // ---------- native workspace templates (T51) ----------
+
+    /// V66: what base c43fc4e sent for `native_scenario`, before native templates existed.
+    const LEGACY_LOG: [&str; 18] = [
+        "aerospace move-workspace-to-monitor --workspace 1 -- 1",
+        "aerospace move-workspace-to-monitor --workspace 3 -- 3",
+        "aerospace flatten-workspace-tree --workspace C",
+        "aerospace layout --root --workspace C tiles",
+        "aerospace layout --root --workspace C horizontal",
+        "aerospace move --window-id 10 --boundaries workspace --boundaries-action stop right",
+        "aerospace flatten-workspace-tree --workspace 1",
+        "aerospace layout --root --workspace 1 vertical",
+        "aerospace flatten-workspace-tree --workspace A",
+        "aerospace layout --root --workspace A vertical",
+        "aerospace flatten-workspace-tree --workspace C",
+        "aerospace layout --root --workspace C tiles",
+        "aerospace layout --root --workspace C horizontal",
+        "aerospace move --window-id 10 --boundaries workspace --boundaries-action stop right",
+        "aerospace move --window-id 10 --boundaries workspace --boundaries-action stop right",
+        "aerospace move --window-id 49 --boundaries workspace --boundaries-action stop right",
+        "aerospace move --window-id 49 --boundaries workspace --boundaries-action stop right",
+        "aerospace join-with --window-id 49 left",
+    ];
+
+    /// A pass that rebuilds `C`, an arrival drain that rebuilds it again, then an unlock verify.
+    fn native_scenario(f: FakeAero) -> Vec<String> {
+        let (mut w, _d) = live(f, &tpl_any());
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        w.aero.add_window("C", 49, "msgr", "Messenger", false);
+        w.handle(moved(49, "C", None, "msgr"));
+        w.queue_drained();
+        w.handle(Msg::Trigger(Trigger::Unlock));
+        w.tick(later());
+        w.aero.log.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn v66_absent_or_unknown_support_sends_what_c43fc4e_sent_command_for_command() {
+        assert_eq!(native_scenario(tpl_on_3()), LEGACY_LOG, "Absent: a stock AeroSpace");
+        let mut unknown = tpl_on_3().with_native("S1");
+        unknown.fail_templates = true;
+        assert_eq!(native_scenario(unknown), LEGACY_LOG, "Unknown: the probe never answers");
+    }
+
+    /// `C` (no `when`) on monitor 3 with LINE 44 and IGCL 10, on a fork AeroSpace, after one pass:
+    /// AeroSpace holds the template and the pass applied it.
+    fn native_built() -> (TestWorker, tempfile::TempDir) {
+        let (mut w, d) = live(tpl_on_3().with_native("S1"), &tpl_any());
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(w.aero.guard.synced.owned.contains_key("C"), "{:?}", w.aero.log);
+        assert!(w.aero.log.iter().all(|c| !matches!(c, Cmd::MoveWindow { .. } | Cmd::JoinWith { .. }) && *c != Cmd::Flatten { ws: "C".into() }), "{:?}", w.aero.log);
+        w.aero.log.clear();
+        (w, d)
+    }
+
+    fn c_built(extra: &[u32]) -> Tree {
+        Tree::Split(Axis::H, vec![Tree::Win(44), Tree::Split(Axis::V, [10].iter().chain(extra).map(|&id| Tree::Win(id)).collect())])
+    }
+
+    #[test]
+    fn v61_the_third_arrival_on_an_owned_c_sends_no_command_and_trips_nothing() {
+        let (mut w, d) = native_built();
+        let before = w.persisted.template_records["C"].clone();
+        w.aero.add_window("C", 49, "msgr", "Messenger", false);
+        w.handle(moved(49, "C", None, "msgr"));
+        let queries = w.aero.queries;
+        w.queue_drained();
+        assert_eq!(w.aero.queries, queries, "V61 a: the drain makes no read");
+        assert!(w.aero.log.is_empty(), "AeroSpace placed it: {:?}", w.aero.log);
+        assert_eq!(w.aero.guard.tripped, 0);
+        assert_eq!(w.aero.tree("C"), c_built(&[49]), "in the template shape");
+        assert_eq!(Persisted::load(&d.path().join("state.json")).template_records["C"], before, "V61 a: no record refresh");
+        assert!(w.pending.is_none());
+        let st = ask(&mut w, Request::Status);
+        assert!(st.text.contains("workspace template: live; C applied; native C\n"), "{}", st.text);
+        assert_eq!((st.json["workspace_template"]["native"]["instance"].as_str(), st.json["workspace_template"]["tripwire"].as_u64()), (Some("S1"), Some(0)));
+    }
+
+    /// The real third arrival: its window-detected verify reads, finds the stale record no
+    /// mismatch (V61 e counts only a missing one), and sends nothing.
+    #[test]
+    fn v61_the_third_arrival_with_its_window_detected_verify_sends_no_command() {
+        let (mut w, _d) = native_built();
+        w.aero.add_window("C", 49, "msgr", "Messenger", false);
+        w.handle(Msg::Window(WindowEvent::WindowDetected {}));
+        assert!(w.pending.as_ref().is_some_and(|p| !p.full), "a verify is armed");
+        w.handle(moved(49, "C", None, "msgr"));
+        w.queue_drained();
+        let queries = w.aero.queries;
+        w.tick(later());
+        assert!(w.aero.queries > queries && w.pending.is_none(), "the verify read and armed no re-pass");
+        assert!(w.aero.log.is_empty(), "{:?}", w.aero.log);
+        assert_eq!(w.aero.tree("C"), c_built(&[49]));
+    }
+
+    /// Codex review: an arrival lands while the template does not apply; the workspace returns
+    /// before the drain, with no full pass armed. AeroSpace saw the window unprojected, so the
+    /// next full pass must still `--apply`.
+    #[test]
+    fn v61_an_arrival_off_monitor_then_a_return_before_the_drain_gets_its_apply_at_the_next_full_pass() {
+        let mut f = FakeAero::new(&desk3(), &[("X", 2, true, 0, Axis::H)], "X").with_native("S1");
+        f.add_window("X", 44, "line", "LINE", false);
+        f.add_window("X", 10, "igcl", "IGCL", false);
+        let (mut w, _d) = live(f, &TPL.replace("[\"C\"]", "[\"X\"]"));
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(w.aero.guard.owned().contains("X") && w.persisted.template_records.contains_key("X"), "{:?}", w.aero.log);
+        // Docked: X on the landscape panel, where `when = builtin` fails. No pass runs there.
+        w.aero.run(&Cmd::Move { ws: "X".into(), monitor: 3, target: "3".into() }).unwrap();
+        w.aero.add_window("X", 49, "msgr", "Messenger", false);
+        w.handle(moved(49, "X", None, "msgr"));
+        w.aero.run(&Cmd::Move { ws: "X".into(), monitor: 2, target: "2".into() }).unwrap();
+        assert!(w.pending.is_none());
+        w.aero.log.clear();
+        let queries = w.aero.queries;
+        w.queue_drained();
+        assert_eq!((w.aero.queries, w.aero.log.len()), (queries, 0), "{:?}", w.aero.log);
+        let built = Tree::Split(Axis::H, vec![Tree::Win(44), Tree::Split(Axis::V, vec![Tree::Win(10), Tree::Win(49)])]);
+        assert_ne!(w.aero.tree("X"), built, "AeroSpace never projected the arrival");
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert_eq!(w.aero.log.iter().filter(|c| matches!(c, Cmd::ApplyTemplate { ws } if ws == "X")).count(), 1, "{:?}", w.aero.log);
+        assert_eq!(w.aero.tree("X"), built);
+    }
+
+    #[test]
+    fn v63_the_tripwire_stops_a_legacy_rebuild_forced_onto_an_owned_workspace() {
+        let (mut w, _d) = native_built();
+        w.aero.add_window("C", 49, "msgr", "Messenger", false);
+        let t = rules::resolve(&w.config, &desk3(), None).templates[0].template.clone();
+        w.aero.windows().unwrap();
+        let details = w.aero.window_details().unwrap();
+        let b = pass::Rebuild::of(&t, &details, &TemplateRecords::new(), false); // the V43 recipe, by mistake
+        let n = b.cmds.len();
+        assert!(n > 3 && b.cmds.iter().any(|c| matches!(c, Cmd::JoinWith { .. })), "{:?}", b.cmds);
+        let (mut records, mut executed) = (TemplateRecords::new(), vec![]);
+        pass::run_rebuild(&mut w.aero, b, &mut records, &mut |_| {}, &AtomicBool::new(false), &mut executed).unwrap();
+        assert!(w.aero.log.is_empty(), "every tree command stopped at the guard: {:?}", w.aero.log);
+        assert_eq!(w.aero.guard.tripped as usize, n);
+        assert_eq!(w.aero.tree("C"), c_built(&[49]), "AeroSpace's tree stands");
+        assert!(ask(&mut w, Request::Status).text.contains(&format!("; native C; tripwire {n}\n")));
+    }
+
+    #[test]
+    fn v61_ownership_ends_a_legacy_stuck_mark_so_status_stops_warning() {
+        let (mut w, _d) = native_built();
+        w.persisted.template_records.get_mut("C").unwrap().stuck = true; // a legacy rebuild that drifted
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(w.aero.guard.owned().contains("C"));
+        let st = ask(&mut w, Request::Status);
+        assert!(!st.text.contains("tree still differs after rebuild"), "{}", st.text);
+        assert_eq!(st.exit, 0, "{}", st.text);
+        assert!(!w.persisted.template_records["C"].stuck, "V61 c: drift is AeroSpace's business now");
+    }
+
+    /// `native_built`, then a reload turns C's root to `v`; the debounced sync has not run, so
+    /// AeroSpace still holds the `h` template.
+    fn native_reloaded_to_v() -> (TestWorker, tempfile::TempDir) {
+        let (mut w, d) = native_built();
+        std::fs::write(d.path().join("cfg.toml"), format!("{EXAMPLE}{}", tpl_any().replace("root = \"h\"", "root = \"v\""))).unwrap();
+        assert_eq!(ask(&mut w, Request::Reload).exit, 0);
+        assert!(w.aero.log.is_empty(), "the sync waits for the armed pass");
+        (w, d)
+    }
+
+    fn root_axis(t: &Tree) -> Option<Axis> {
+        match t {
+            Tree::Split(a, _) => Some(*a),
+            Tree::Win(_) => None,
+        }
+    }
+
+    #[test]
+    fn v60_arrange_after_a_reload_does_not_apply_the_template_aerospace_still_holds() {
+        let (mut w, _d) = native_reloaded_to_v();
+        let r = arrange(&mut w, Some("C"), false);
+        assert_eq!(r.exit, 0, "{}", r.text);
+        assert!(!w.aero.log.contains(&Cmd::ApplyTemplate { ws: "C".into() }), "the stale h template: {:?}", w.aero.log);
+        assert_eq!((w.aero.guard.tripped, w.aero.guard.owned().contains("C")), (0, false), "not owned until the sync: the legacy recipe runs");
+        assert_eq!(root_axis(&w.aero.tree("C")), Some(Axis::V), "the template as configured now");
+    }
+
+    /// Codex review: a preview only prints. It keeps the cached ownership, so once the config is
+    /// back to what AeroSpace holds, an arrival is AeroSpace's again.
+    #[test]
+    fn v60_arrange_dry_run_keeps_ownership_so_a_restored_config_sends_nothing_on_arrival() {
+        let (mut w, d) = native_reloaded_to_v();
+        let r = arrange(&mut w, Some("C"), true);
+        assert_eq!(r.exit, 0, "{}", r.text);
+        assert!(w.aero.guard.owned().contains("C"), "a preview evicts nothing");
+        std::fs::write(d.path().join("cfg.toml"), format!("{EXAMPLE}{}", tpl_any())).unwrap();
+        assert_eq!(ask(&mut w, Request::Reload).exit, 0);
+        w.aero.add_window("C", 49, "msgr", "Messenger", false);
+        w.handle(moved(49, "C", None, "msgr"));
+        w.queue_drained();
+        assert!(w.aero.log.is_empty(), "no legacy flatten or join: {:?}", w.aero.log);
+        assert_eq!(w.aero.guard.tripped, 0);
+        assert_eq!(w.aero.tree("C"), c_built(&[49]));
+    }
+
+    #[test]
+    fn v60_an_arrival_after_a_reload_rebuilds_instead_of_recording_the_stale_projection() {
+        let (mut w, _d) = native_reloaded_to_v();
+        w.aero.add_window("C", 49, "msgr", "Messenger", false);
+        w.handle(moved(49, "C", None, "msgr"));
+        w.queue_drained();
+        assert!(!w.aero.log.is_empty() && w.aero.guard.tripped == 0, "{:?}", w.aero.log);
+        assert_eq!(root_axis(&w.aero.tree("C")), Some(Axis::V), "rebuilt to the new template, not AeroSpace's h projection");
+    }
+
+    #[test]
+    fn v60_explain_config_judges_drift_with_the_candidates_ownership() {
+        let (mut w, d) = native_built();
+        w.aero.add_window("C", 49, "msgr", "Messenger", false);
+        w.handle(moved(49, "C", None, "msgr"));
+        w.queue_drained(); // AeroSpace placed it
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later()); // its `--apply` saves the record (V61 b)
+        // Hand-rearranged: IGCL out of its v-stack, Messenger alone in it (B10).
+        w.aero.set_tree("C", &Tree::Split(Axis::H, vec![Tree::Win(44), Tree::Win(10), Tree::Split(Axis::V, vec![Tree::Win(49)])]), 10);
+        let cand = d.path().join("cand.toml");
+        std::fs::write(&cand, format!("{EXAMPLE}{}", tpl_any().replace("root = \"h\"", "when = { external = true }\nroot = \"h\""))).unwrap();
+        let ex = ask(&mut w, Request::Explain { config: Some(cand) });
+        assert!(ex.text.contains("native: not exported"), "{}", ex.text);
+        assert!(ex.text.contains("record: pending: tree drifted"), "not owned under the candidate, so drift counts: {}", ex.text);
+    }
+
+    #[test]
+    fn v61_arrange_and_a_verify_with_no_record_send_one_apply() {
+        let (mut w, _d) = native_built();
+        let r = arrange(&mut w, Some("C"), false);
+        assert_eq!((r.exit, r.text.as_str()), (0, "arranged C: 1 command(s)\n"));
+        assert_eq!(w.aero.log, [Cmd::ApplyTemplate { ws: "C".into() }], "V61 d");
+        w.aero.log.clear();
+        w.persisted.template_records.clear(); // e.g. the pass that dropped it ran while C was elsewhere
+        w.handle(Msg::Trigger(Trigger::Unlock));
+        w.tick(later());
+        assert!(w.aero.log.is_empty(), "verify reads only: {:?}", w.aero.log);
+        assert!(w.pending.as_ref().is_some_and(|p| p.full && p.repass), "V61 e: a mismatch, one re-pass");
+        w.tick(later());
+        assert_eq!(w.aero.log, [Cmd::ApplyTemplate { ws: "C".into() }]);
+    }
+
+    #[test]
+    fn v59_pin_clears_aerospaces_template_at_once_and_unpin_pushes_it_again() {
+        let (mut w, _d) = native_built();
+        assert_eq!(ask(&mut w, Request::Pin { workspace: Some("C".into()) }).exit, 0);
+        assert!(matches!(&w.aero.log[..], [Cmd::PushTemplate { ws, payload }] if ws == "C" && payload.root.is_none() && payload.generation == 1), "{:?}", w.aero.log);
+        assert!(w.aero.guard.owned().is_empty());
+        assert!(ask(&mut w, Request::Explain { config: None }).text.contains("record: not applied: pinned\n       native: not owned: pinned\n"));
+        w.aero.log.clear();
+        assert_eq!(ask(&mut w, Request::Unpin { workspace: Some("C".into()), all: false }).exit, 0);
+        w.tick(later());
+        assert!(matches!(&w.aero.log[..], [Cmd::PushTemplate { payload, .. }, Cmd::ApplyTemplate { .. }] if payload.root.is_some() && payload.generation == 2), "{:?}", w.aero.log);
+        assert!(ask(&mut w, Request::Explain { config: None }).text.contains("native: owned (generation 2)\n"));
+    }
+
+    #[test]
+    fn v59_a_pin_that_expires_on_an_empty_workspace_pushes_the_template_back() {
+        let (mut w, _d) = native_built();
+        assert_eq!(ask(&mut w, Request::Pin { workspace: Some("C".into()) }).exit, 0);
+        for id in [44, 10] {
+            w.aero.close_window(id);
+        }
+        w.aero.log.clear();
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(w.persisted.pins.is_empty(), "the pin expired");
+        assert!(w.aero.log.iter().any(|c| matches!(c, Cmd::PushTemplate { ws, payload } if ws == "C" && payload.root.is_some())), "AeroSpace holds it before the next window: {:?}", w.aero.log);
+        assert!(w.aero.guard.owned().contains("C"));
+    }
+
+    /// Codex review: a display change during the sync after an automatic expiry stops its push;
+    /// only an explicit pin request ignores the abort flag.
+    #[test]
+    fn v59_a_pin_that_expires_honours_a_display_abort_but_an_explicit_pin_does_not() {
+        let (mut w, _d) = native_built();
+        w.abort.store(true, Ordering::SeqCst);
+        assert_eq!(ask(&mut w, Request::Pin { workspace: Some("C".into()) }).exit, 0);
+        assert!(w.aero.log.iter().any(|c| matches!(c, Cmd::PushTemplate { ws, .. } if ws == "C")), "the user's pin clears anyway: {:?}", w.aero.log);
+        for id in [44, 10] {
+            w.aero.close_window(id);
+        }
+        // The pass's gate reads the screens twice; the display changes on the next read, the sync's.
+        let (abort, mut reads) = (w.abort.clone(), 0);
+        w.screens = Box::new(move || {
+            reads += 1;
+            if reads > 2 {
+                abort.store(true, Ordering::SeqCst);
+            }
+            desk3().into_iter().map(|d| d.screen).collect()
+        });
+        w.aero.log.clear();
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(w.persisted.pins.is_empty(), "the pass ran and the pin expired");
+        assert!(!w.aero.log.iter().any(|c| matches!(c, Cmd::PushTemplate { .. })), "the stale profile pushes nothing: {:?}", w.aero.log);
+        assert!(!w.aero.guard.owned().contains("C"));
+    }
+
+    #[test]
+    fn v59_pin_saves_the_pin_but_says_so_when_aerospace_keeps_the_template() {
+        let (mut w, _d) = native_built();
+        w.aero.refuse_templates = Some("Stale template generation 1".into());
+        let r = ask(&mut w, Request::Pin { workspace: Some("C".into()) });
+        assert_ne!(r.exit, 0, "{}", r.text);
+        assert!(r.text.starts_with("pinned C on "), "the local pin is saved: {}", r.text);
+        assert!(r.text.contains("AeroSpace still holds C's template: Stale template generation 1"), "{}", r.text);
+        assert!(w.persisted.pins.iter().any(|p| p.workspace == "C"));
+        let (mut w, _d) = native_built();
+        w.aero.fail_templates = true;
+        let r = ask(&mut w, Request::Pin { workspace: Some("C".into()) });
+        assert_ne!(r.exit, 0, "{}", r.text);
+        assert!(r.text.contains("AeroSpace may still hold C's template: its template store did not answer"), "{}", r.text);
+    }
+
+    #[test]
+    fn v58_an_aerospace_restart_resets_support_and_the_next_pass_pushes_again() {
+        let (mut w, _d) = native_built();
+        w.handle(Msg::AeroSocket(false));
+        assert_eq!(w.aero.guard.synced.support, native::Native::Unknown);
+        assert!(w.aero.guard.owned().is_empty(), "nothing is owned until a probe says so");
+        w.aero.native = Some(crate::testutil::FakeNative { instance: "S2".into(), store: Default::default() });
+        w.handle(Msg::AeroSocket(true));
+        w.tick(later()); // the backstop pass
+        assert!(matches!(&w.aero.log[..], [Cmd::PushTemplate { payload, .. }, Cmd::ApplyTemplate { .. }] if payload.server_instance == "S2" && payload.generation == 0), "{:?}", w.aero.log);
+        assert_eq!(w.aero.guard.synced.support, native::Native::Present { instance: "S2".into() });
+        assert_eq!(w.aero.tree("C"), Tree::Split(Axis::H, vec![Tree::Win(44), Tree::Win(10)]), "AeroSpace projected it");
+    }
+
+    #[test]
+    fn v59_an_exhausted_generation_warns_and_explain_says_so() {
+        let mut f = tpl_on_3().with_native("S1");
+        let other = native::Exported { monitor: native::Monitor::Any, root: native::TemplateSplit { orientation: Axis::H, layout: crate::config::Kind::Tiles, children: vec![native::TemplateNode::Slot { app: "zzz".into() }] } };
+        f.native.as_mut().unwrap().store.insert("C".into(), crate::testutil::FakeTemplate { generation: u64::MAX, template: Some(other), membership: None });
+        let (mut w, _d) = live(f, &tpl_any());
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        let st = ask(&mut w, Request::Status);
+        assert_eq!(st.exit, 4);
+        assert!(st.text.contains("template C: AeroSpace's template generation is exhausted; legacy path"), "{}", st.text);
+        assert!(ask(&mut w, Request::Explain { config: None }).text.contains("native: not owned: generation exhausted\n"));
+    }
+
+    #[test]
+    fn v60_a_template_refused_twice_warns_and_stays_on_the_legacy_path() {
+        let mut f = tpl_on_3().with_native("S1");
+        f.refuse_templates = Some("Workspace 'C' already has a different template at generation 0".into());
+        let (mut w, _d) = live(f, &tpl_any());
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert_eq!(w.aero.log.iter().filter(|c| matches!(c, Cmd::PushTemplate { .. })).count(), 2, "one retry: {:?}", w.aero.log);
+        assert_eq!(flattens(&w.aero.log), 1, "the legacy recipe built it: {:?}", w.aero.log);
+        let st = ask(&mut w, Request::Status);
+        assert_eq!(st.exit, 4);
+        assert!(st.text.contains("template C: AeroSpace refused it: Workspace 'C' already has a different template at generation 0"), "{}", st.text);
+        assert!(st.text.contains("; native none\n"), "{}", st.text);
+        assert!(ask(&mut w, Request::Explain { config: None }).text.contains("native: not owned: Workspace 'C' already has"));
+        w.aero.refuse_templates = None;
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(ask(&mut w, Request::Status).text.contains("; native C\n"), "the next sync owns it and the warning goes");
+        assert!(w.warnings.list().iter().all(|x| x.class != Class::Native));
+    }
+
+    #[test]
+    fn i_nat_dry_run_shows_the_push_and_one_apply_and_v65_observe_sends_neither() {
+        let (mut w, _d) = live(tpl_on_3().with_native("S1"), &tpl_any());
+        let dry = ask(&mut w, Request::Reconcile { dry_run: true, config: None });
+        assert!(dry.text.contains("workspace-template rebuild:\n  C    first run\n"), "{}", dry.text);
+        assert!(dry.text.contains("  aerospace set-workspace-template --workspace C --stdin (generation 0)\n  aerospace set-workspace-template --workspace C --apply\n"), "{}", dry.text);
+        assert!(!dry.text.contains("flatten-workspace-tree --workspace C"), "{}", dry.text);
+        assert!(w.aero.log.is_empty(), "reads only");
+        let (mut w, _d) = live(tpl_on_3().with_native("S1"), &tpl_any());
+        w.observe = true;
+        let dry = ask(&mut w, Request::Reconcile { dry_run: true, config: None });
+        assert!(dry.text.contains("--stdin (generation 0)") && dry.text.contains("flatten-workspace-tree --workspace C"), "would push, then the legacy recipe: {}", dry.text);
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(w.aero.log.is_empty(), "V65: observe pushes and applies nothing: {:?}", w.aero.log);
+        assert!(w.aero.guard.owned().is_empty(), "and owns nothing");
     }
 }

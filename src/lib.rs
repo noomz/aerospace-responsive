@@ -9,6 +9,7 @@ pub mod gaps;
 pub mod install;
 pub mod ipc;
 pub mod macos;
+pub mod native;
 pub mod pass;
 pub mod paths;
 pub mod render;

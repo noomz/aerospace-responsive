@@ -492,3 +492,142 @@ B8|2026-11-13|drain rebuild (window arrival) that failed or aborted halfway was 
 B9|2026-11-14|AeroSpace restart: old socket unlinked and new one bound inside one kqueue wakeup; watcher compared existence only (true → true), sent no edge, V51 never dropped records; new server reused ids 3/5/20, so `C` showed `up to date` while flat|V55
 B10|2026-11-15|`C` showed `up to date` while live tree was h[IGCL, LINE, v[Messenger]] (IGCL out of its v-stack): the pass compares record vs wanted record only (V41) and never the live tree, though each window's parent layout is in the read. What regrouped it is unknown: after the last rebuild (2026-11-14T16:36Z) came a move of `C` herdr T6 → Built-in (16:37) or a hand move; `reload-config` ruled out by a live probe. User decision: drift is rebuilt, pin is the opt-out|V56
 B11|2026-11-15|normalization off (desk config): `window-closed` leaves a one-child container (C = v[LINE, h[IGCL]] after Messenger closes), accepted by V41; V56 compared against the collapsed canonical tree (V39), so IGCL read `h_tiles` vs wanted `v_tiles` and the next pass rebuilt C (flatten, sizes reset) though a close is not a trigger (V40). Found by a probe test in T43, before deploy. User decision: tolerate the lone window|V57
+
+# SPEC: native workspace templates
+
+Drafted 2026-11-30 for issue #15 (payload and push rules: #14; fixes the first-draw flash of #10). Ids continue the
+specs above (last used C25, V57, T46, B11).
+Terms (add to `CONTEXT.md`, T53): **Native template** = a workspace template held by AeroSpace itself (fork
+`trial/native-templates`), projected before every layout. **Owned workspace** = one whose native template is the one
+the daemon wants, on the running AeroSpace server; while its template applies (V42), AeroSpace is its only tree writer.
+
+## §G goal
+
+With a fork AeroSpace that holds workspace templates, the daemon pushes its templates there and stops writing the
+tree of every owned workspace: the third window arriving on `C` takes 1 layout pass and 0 daemon commands. With any
+other AeroSpace build nothing changes.
+
+## §C constraints
+
+- C26 Fork delta, scoped. C19 (stock commands only) still holds for the legacy path. The native path uses the fork's
+  `list-workspace-templates --json` and `set-workspace-template --workspace W --stdin | --apply`, and only after the
+  probe (V58) found them.
+- C27 One writer per workspace. An owned workspace (V60) whose template applies (V42) gets no flatten, layout, move
+  or join from the daemon, from any trigger. Where its `when` fails, AeroSpace's template is inactive and the
+  `[[layout]]` rule writes it as before (V63). A workspace that is not owned keeps every legacy writer (V40-V57)
+  unchanged. Amended 2026-11-30 (T50): the draft said "from any trigger" for every owned workspace, which V61 and V63
+  contradicted for a docked one.
+- C28 Drift repair off for owned workspaces (amends C21, V56 for them only). AeroSpace keeps a hand-made rearrangement
+  of the same windows until the next arrival, departure, template change or `--apply`. This reverses the B10 ruling
+  for owned workspaces, as #15 asks. Pin stays the opt-out.
+- C29 Export is partial. AeroSpace slots match by app bundle id only, and its monitor condition is `any`,
+  `built-in` or `portrait`. A template with a `title` slot, or a `when` other than absent, `{ builtin = true }` or
+  `{ portrait = true }`, stays on the legacy path, and explain says why. Weights, focus, accordion inside the tree:
+  out of scope (C25). Amended 2026-11-30 (review): a slot with `app = "NULL-APP-BUNDLE-ID"` stays on the legacy path
+  too (`bundle-less slot`), because AeroSpace's projector matches the raw optional bundle id and would put those
+  windows in the rest group (V64). So does a template deeper than 32 levels, the root split counted as level 1
+  (`deeper than 32 levels`): this daemon is the only pusher, and the probe must decode every listing it leaves.
+- C30 Never poll (C2). Sync runs inside triggers that already exist; no timer retries a failed push or `--apply`.
+- C31 Rest-window order differs, by design. AeroSpace keeps rest windows in tree order; the daemon cannot read tree
+  order (C20) and sorts them by id. The shared fixture (V64) lists windows by ascending id, so the two agree there.
+
+## §I interfaces
+
+- I.nat.probe — `aerospace list-workspace-templates --json` →
+  `{"server-instance": S, "workspaces": [{"workspace", "generation", "monitor", "root" | null, "last-result"}]}`.
+  Stderr exactly `Unrecognized subcommand 'list-workspace-templates'` = no support (the CLI exits 2 with it; the exit
+  code is not checked, amended 2026-11-30).
+- I.nat.push — `aerospace set-workspace-template --workspace W --stdin`, one JSON line on stdin:
+  `{"version":1,"server-instance":S,"generation":G,"monitor":"any"|"built-in"|"portrait","root":SPLIT|null}`;
+  `SPLIT = {"type":"split","orientation":"h"|"v","layout":"tiles","children":[SPLIT | {"type":"slot","app-bundle-id":A}]}`.
+  Nested splits alternate orientation (C22). Rejection (stale generation, other instance, different template at the
+  same generation) exits non-zero, changes nothing, says which on stderr. `Cmd::PushTemplate { ws, payload }`
+  prints as `set-workspace-template --workspace C --stdin (generation G)`; `Aero::run` pipes the payload under the
+  same call deadline.
+- I.nat.apply — `aerospace set-workspace-template --workspace W --apply` (`Cmd::ApplyTemplate { ws }`). Changes the
+  tree only when it differs; fails while the template is inactive (monitor unmet, invisible window, rules pending).
+- I.nat.cli.status — the I.tpl.cli.status line gains `; native C D` (owned workspaces) or `; native none` (supported,
+  nothing owned) | `; native absent` | `; native unknown`, and `; tripwire N` when N > 0. `--json` gains `native` (`absent` | `unknown` |
+  `{instance, owned: [..]}`) and `tripwire` (count).
+- I.nat.cli.explain — per template a `native:` line: `owned (generation G)` | `not exported: title slot` |
+  `not exported: bundle-less slot` | `not exported: deeper than 32 levels` |
+  `not exported: when <pred>` | `not owned: <push error>` | `not owned: generation exhausted` | `not owned: pinned` | `not owned: not synced yet` (no sync
+  since the template appeared) | `absent` | `unknown`. `--json` gains `native`.
+- I.nat.cli.dryrun — pushes a pass would send appear in its command list; an owned rebuild shows as one
+  `set-workspace-template --workspace C --apply` with the usual reason.
+- I.nat.fixture — `tests/fixtures/template-projection.json`:
+  `{"version":1,"cases":[{"name", "template": SPLIT, "windows": [{"id", "app"}], "expected": TREE}]}`, with
+  `TREE = {"type":"split","orientation","layout":"tiles","children":[TREE | {"type":"window","window-id":N}]}`.
+  Windows in ascending id. Its sha256 is pinned in both test suites.
+
+## §V invariants
+
+- V58 Support per server run. `Native` = `Unknown` | `Absent` | `Present { instance }`. Start and every
+  `AeroSocket` edge (V51, V55) set `Unknown` and clear the owned set. A probe (I.nat.probe) sets `Absent` only on
+  the exact unrecognized-subcommand stderr; any other failure (timeout, socket down, bad JSON) leaves `Unknown`, and
+  the next pass probes again. `Absent` sends no template command until the next edge.
+- V59 Sync = converge (desired vs stored, like placement). In each full pass, after placement and converge, before
+  the template step (V44), or right after an empty snapshot, which still syncs so AeroSpace holds the templates
+  before the first window lands (amended 2026-11-30, review): one probe read, then a pure `plan_sync(wanted, stored) -> Plan { pushes, exhausted }`. Wanted = every
+  effective template that exports (C29) and is not pinned, with `root` + `monitor`; plus a `null` root for each
+  workspace AeroSpace stores a non-null root for that is not wanted (template removed, pinned, not exported). Equal
+  stored template → no push. Otherwise generation = stored + 1 (0 when none). A stored generation of `u64::MAX` has
+  no next one: that workspace gets no push, stays not owned, and warns `template C: AeroSpace's template generation is
+  exhausted; legacy path`; the other workspaces sync as usual (amended 2026-11-30, review). The pass's triggers already cover
+  startup, profile change and lock, dock, config reload, unpin and server restart (#14). The pass's abort flag (V44)
+  is checked before each push and before the retry, as the rebuild step checks it: a push can reproject at once
+  (amended 2026-11-30, review). `pin` syncs at once, and so does a pass that clears a pin
+  because its workspace is empty (that pass synced with the old pins; amended 2026-11-30, review). That expiry sync
+  honours the pass's abort flag; only `pin` ignores it, since the clear is the user's (amended 2026-11-30, review). The local pin
+  stands either way; when AeroSpace refused the clear, its generation is exhausted, or its store did not answer, the
+  reply adds `AeroSpace still holds C's template: <why>` (or `may still hold`) and exits 4 (amended 2026-11-30,
+  review).
+- V60 Owned = wanted non-null and AeroSpace's stored root and monitor equal it after sync, on the current instance.
+  Kept in memory only. Amended 2026-11-30 (review): the owned entry carries the template AeroSpace holds. The arrival
+  drain and `arrange` compare it with the template's export now. A different one (a reload or a profile lock before
+  the next sync) drops the entry, so that workspace takes the legacy path, and the tripwire lets it, until the
+  sync. Explain says `not owned: not synced yet` then. A rejected push re-reads the probe once and retries with the fresh instance and generation. That retry plans
+  ownership and every push again from the fresh listing, not only the refused ones: a new server instance holds
+  nothing the old one did (amended 2026-11-30, review). A retry probe that does not answer leaves support `Unknown`
+  and nothing owned, not the ownership the first listing gave (amended 2026-11-30, review); a
+  second rejection leaves the workspace not owned (legacy path) and warns `template C: AeroSpace refused it: <stderr>`.
+- V61 Owned writers. For an owned workspace whose template applies (V42): (a) an arrival the queue drain (V40 b)
+  finds there, judged from what the guard already knows, gets no read, no record refresh and no command. Its record
+  goes stale, so the next full pass sends its one idempotent `--apply` (b). That also projects an arrival that
+  landed while `when` was false. A hand rearrangement made after an arrival is redone at that pass, per the B10
+  ruling; pin is the opt-out (amended 2026-11-30, review); (b) a pass whose record is pending (V41) sends one
+  `--apply` instead of the rebuild recipe (V43), and saves the record after it succeeds. This covers the return to a
+  matching monitor, which AeroSpace does not re-project by itself; (c) drift (V56, V57) is not judged, and the sync that owns it ends a legacy V56 stuck mark, so its warning goes
+  (amended 2026-11-30, review); (d) `arrange`
+  sends `--apply`; (e) a verify-only pass counts an owned, applying workspace with no record as a mismatch
+  (`workspace C template not applied`), so the one re-pass sends `--apply`; only when it has a tiled window, since
+  otherwise the re-pass sends nothing and saves no record (amended 2026-11-30, review). V52 and close pruning stay as they are.
+- V62 A failed `--apply` is not a pass error. It leaves no record, logs `template C: AeroSpace did not apply: <stderr>`,
+  spends no re-pass, and the next trigger tries again (C30). Usual cause: an invisible window right after unlock.
+- V63 Tripwire, at the one place commands are sent. Before any `Flatten`, `Layout`, `LayoutKind`, `MoveWindow` or
+  `JoinWith` runs, it resolves the target workspace (`--workspace`, or the window id through the latest window
+  read). A target that is owned and applying (V61) means the command is skipped, logged
+  `tripwire: <cmd> on owned C`, and counted for `status`. A target that is owned but not applying (for example docked:
+  the `[[layout]]` rule flattens it, AeroSpace's template is inactive there) passes.
+- V64 One placement spec. The fixture (I.nat.fixture) runs in this crate's tests (V38 assignment + V39 shape, and
+  `export` round-trip) and in the fork's Swift tests (`project()` + `canonical`), each against the same pinned
+  sha256. Editing one copy fails the other suite until both move together.
+- V65 Observe and dry-run send no push and no `--apply`; observe treats nothing as owned and logs the pushes it
+  would make (V49).
+- V66 No support = no change. With `Absent` or `Unknown` every path is the legacy one, byte for byte. While
+  `Unknown`, an arrival drain still rebuilds as today (V40 b).
+
+## §T tasks
+
+T47 is the blocking step; T48-T52 build on it; T52 is in the fork repo. T54 needs the fork build installed.
+
+id|status|task|cites
+-|-|-|-
+T47|x|fixture: `tests/fixtures/template-projection.json` (cases ported from `ProjectTemplateTest.swift` that fit C22 and tiles) + sha256 pin; Rust test parses `template` to a `Template`, checks `export` round-trip, runs assignment + canonical shape, compares `expected`|V64,I.nat.fixture
+T48|x|aero: `Cmd::PushTemplate` (stdin, bounded), `Cmd::ApplyTemplate`, `Aero::templates()` probe read + classification (exact stderr); `FakeAero` models AeroSpace's store: instance, generation rules, null clear, rejections with stderr, listing|V58,I.nat.probe,I.nat.push,I.nat.apply
+T49|x|core: `native::export` (C29 reasons) + pure `plan_sync` + tests (equal → none, changed → stored + 1, removed / pinned → null, not exported → null if stored, new instance)|V59,C29
+T50|x|pass: sync step, owned set, owned `--apply` in place of the recipe, drift skip, verify-only no-record mismatch, `--apply` failure non-fatal; tests incl. dock → undock → dock = one `--apply` per return, 0 tree commands|V59,V60,V61,V62,V44
+T51|x|worker: drain refreshes owned records with no command; `arrange` → `--apply`; pin syncs; edges reset support; retry once on reject; tripwire at the send sink with id → workspace map; observe; status / explain / dry-run / json; test: third arrival on owned `C` sends 0 commands, tripwire 0; test: `Absent` behaves byte for byte as before|V58,V60,V61,V63,V65,V66,I.nat.cli.status,I.nat.cli.explain,I.nat.cli.dryrun
+T52|.|fork: Swift test runs the same fixture through `project` + `canonical`, sha pin; commit on `trial/native-templates`|V64
+T53|x|docs: README native-template section (needs the fork build; what moves to AeroSpace; drift off when owned; title / `when` limits); `CONTEXT.md` terms|C28,C29
+T54|.|acceptance: fork build in VM mac_jr: third arrival on `C` = 1 layout pass, 0 daemon commands, tripwire 0; AeroSpace restart re-pushes; pin clears, unpin re-pushes + `--apply`; desk on 4e598fa4: `status` says `native absent`, dry-run unchanged, `cargo test` + clippy green|T47-T53

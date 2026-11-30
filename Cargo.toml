@@ -8,7 +8,7 @@ repository = "https://github.com/noomz/aerospace-responsive"
 readme = "README.md"
 keywords = ["aerospace", "macos", "window-manager", "tiling", "multi-monitor"]
 categories = ["command-line-utilities"]
-include = ["/src", "/examples", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE", "/aerospace-responsive.example.toml"]
+include = ["/src", "/examples", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE", "/aerospace-responsive.example.toml", "/tests/fixtures/template-projection.json"]
 
 [package.metadata.docs.rs]
 default-target = "aarch64-apple-darwin"
@@ -30,4 +30,5 @@ toml = "1"
 toml_edit = "0.25"
 
 [dev-dependencies]
+sha2 = "0.10"
 tempfile = "3"
