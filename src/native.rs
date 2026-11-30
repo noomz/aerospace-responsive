@@ -258,6 +258,157 @@ pub fn classify(success: bool, stdout: &[u8], stderr: &str) -> Probe {
     }
 }
 
+/// V58: what the running AeroSpace server supports, as the last probe found it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Native {
+    #[default]
+    Unknown,
+    Absent,
+    Present {
+        instance: String,
+    },
+}
+
+/// What one sync left (V59, V60).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Synced {
+    pub support: Native,
+    /// Owned workspace → the generation AeroSpace holds its template at.
+    pub owned: BTreeMap<String, u64>,
+    /// Workspace → AeroSpace's stderr, for pushes refused twice.
+    pub refused: BTreeMap<String, String>,
+}
+
+/// The daemon's view of AeroSpace's template store for this server run. It sits where every
+/// command passes (`Guarded`), so owned is never a copy that can go stale.
+#[derive(Debug, Default)]
+pub struct Guard {
+    pub synced: Synced,
+    /// Workspace → the monitors its template applies on (V42), from the last resolve.
+    pub applies_on: BTreeMap<String, std::collections::BTreeSet<u32>>,
+    /// Workspace → monitor, from the latest window read and the moves since.
+    monitor_of: BTreeMap<String, u32>,
+}
+
+impl Guard {
+    /// V58: an `AeroSocket` edge. The next pass probes again; nothing is owned until it does.
+    pub fn reset(&mut self) {
+        self.synced = Synced::default();
+    }
+
+    pub fn adopt(
+        &mut self,
+        synced: Synced,
+        applies_on: BTreeMap<String, std::collections::BTreeSet<u32>>,
+    ) {
+        self.synced = synced;
+        self.applies_on = applies_on;
+    }
+
+    pub fn owned(&self) -> std::collections::BTreeSet<String> {
+        self.synced.owned.keys().cloned().collect()
+    }
+
+    /// V61: owned, and its template applies on the monitor the workspace is on now.
+    pub fn owns_applying(&self, ws: &str) -> bool {
+        self.synced.owned.contains_key(ws)
+            && self
+                .monitor_of
+                .get(ws)
+                .is_some_and(|m| self.applies_on.get(ws).is_some_and(|on| on.contains(m)))
+    }
+
+    /// I.nat.cli.explain: `t`'s `native:` line.
+    pub fn line(&self, t: &Template, pinned: &std::collections::BTreeSet<String>) -> String {
+        match &self.synced.support {
+            Native::Absent => "absent".into(),
+            Native::Unknown => "unknown".into(),
+            Native::Present { .. } => match (export(t), self.synced.owned.get(&t.workspace)) {
+                (Err(why), _) => format!("not exported: {why}"),
+                (Ok(_), Some(generation)) => format!("owned (generation {generation})"),
+                (Ok(_), None) if pinned.contains(&t.workspace) => "not owned: pinned".into(),
+                (Ok(_), None) => self
+                    .synced
+                    .refused
+                    .get(&t.workspace)
+                    .map_or("not owned: not synced yet".into(), |e| {
+                        format!("not owned: {e}")
+                    }),
+            },
+        }
+    }
+
+    /// Drops `ws` from the owned set (a pin, before its sync lands).
+    pub fn disown(&mut self, ws: &str) {
+        self.synced.owned.remove(ws);
+    }
+}
+
+/// An `Aero` with the template store's `Guard` beside it.
+pub struct Guarded<A> {
+    pub inner: A,
+    pub guard: Guard,
+}
+
+impl<A> Guarded<A> {
+    pub fn new(inner: A) -> Self {
+        Guarded {
+            inner,
+            guard: Guard::default(),
+        }
+    }
+}
+
+impl<A> std::ops::Deref for Guarded<A> {
+    type Target = A;
+    fn deref(&self) -> &A {
+        &self.inner
+    }
+}
+
+impl<A> std::ops::DerefMut for Guarded<A> {
+    fn deref_mut(&mut self) -> &mut A {
+        &mut self.inner
+    }
+}
+
+impl<A: crate::aero::Aero> crate::aero::Aero for Guarded<A> {
+    fn monitors(&mut self) -> anyhow::Result<Vec<crate::world::AeroMonitor>> {
+        self.inner.monitors()
+    }
+    fn windows(&mut self) -> anyhow::Result<crate::world::Snapshot> {
+        let s = self.inner.windows()?;
+        self.guard.monitor_of = s
+            .windows
+            .iter()
+            .map(|w| (w.workspace.clone(), w.monitor))
+            .collect();
+        Ok(s)
+    }
+    fn workspaces(&mut self) -> anyhow::Result<Vec<crate::world::WorkspaceRow>> {
+        self.inner.workspaces()
+    }
+    fn window_details(&mut self) -> anyhow::Result<Vec<WinInfo>> {
+        self.inner.window_details()
+    }
+    fn templates(&mut self) -> Probe {
+        self.inner.templates()
+    }
+    fn run(&mut self, cmd: &crate::aero::Cmd) -> Result<(), String> {
+        let result = self.inner.run(cmd);
+        if let (Ok(()), crate::aero::Cmd::Move { ws, monitor, .. }) = (&result, cmd) {
+            self.guard.monitor_of.insert(ws.clone(), *monitor);
+        }
+        result
+    }
+    fn subscribe(&mut self, sink: crate::aero::Sink) -> anyhow::Result<crate::aero::Subscription> {
+        self.inner.subscribe(sink)
+    }
+    fn guard(&mut self) -> Option<&mut Guard> {
+        Some(&mut self.guard)
+    }
+}
+
 /// The daemon's reading of an AeroSpace split: root axis and tree (I.tpl.cfg shape). Only what
 /// `export` writes reads back: tiles everywhere, each nested split across its parent.
 pub fn tree_of(root: &TemplateSplit) -> Result<(Axis, Vec<Node>), String> {

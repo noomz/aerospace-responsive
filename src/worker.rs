@@ -6,6 +6,7 @@ use crate::config::{self, Config};
 use crate::display::{Display, Screen};
 use crate::gaps;
 use crate::ipc::{Request, Response};
+use crate::native;
 use crate::paths;
 use crate::pass::{self, PassReport};
 use crate::render::{self, LastPass, MonitorView, PinView, StatusView, TemplateStatus, TilingStatus};
@@ -81,7 +82,8 @@ struct Pending {
 }
 
 pub struct Worker<A: Aero, S: FnMut() -> Vec<Screen>> {
-    aero: A,
+    /// AeroSpace behind the template store's guard, which every command passes (V63).
+    aero: native::Guarded<A>,
     screens: S,
     config_path: PathBuf,
     state_path: PathBuf,
@@ -152,7 +154,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         let tiling_on_disk = persisted.exclusive_tiling.clone();
         let templates_on_disk = persisted.template_records.clone();
         let mut w = Worker {
-            aero,
+            aero: native::Guarded::new(aero),
             screens,
             config_path,
             state_path,
@@ -538,12 +540,12 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
             }
             Ok(s) => {
                 let mut m = pass::diff(r, &s, pinned, &BTreeSet::new());
-                // V42, V56: drift is a mismatch here. Only an applying template with a record can
-                // drift, so other verifies (one per new window) make no extra read.
-                let records = &self.persisted.template_records;
-                if r.applying(&s, pinned).iter().any(|ws| records.contains_key(ws)) {
+                // V42, V56: drift is a mismatch here, and V61 e an owned workspace with no record.
+                // Only those can be, so other verifies (one per new window) make no extra read.
+                let (records, owned) = (&self.persisted.template_records, self.aero.guard.owned());
+                if r.applying(&s, pinned).iter().any(|ws| records.contains_key(ws) || owned.contains(ws)) {
                     match self.aero.window_details() {
-                        Ok(d) => m.extend(pass::drift_mismatches(r, &s, pinned, &self.persisted.template_records, &d)),
+                        Ok(d) => m.extend(pass::template_mismatches(r, &s, pinned, &self.persisted.template_records, &d, &owned)),
                         Err(e) => crate::log!("verify: window read failed: {e:#}"),
                     }
                 }
@@ -942,7 +944,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
     /// not wait for an unrelated trigger. Observe logs, records in-process (V49). Ok = the
     /// commands that ran (none: no tiled window); Err = why it did not finish.
     fn rebuild(&mut self, t: &template::Template, details: &[WinInfo], why: &str) -> Result<Vec<Cmd>, String> {
-        let b = pass::Rebuild::of(t, details, &self.persisted.template_records);
+        let b = pass::Rebuild::of(t, details, &self.persisted.template_records, false);
         let cmds = b.cmds.clone();
         let result = if self.observe {
             for c in &cmds {
@@ -985,7 +987,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
     fn predict(&mut self, r: &Resolved, ds: &[Display], pinned: &BTreeSet<String>, plans: &[Plan]) -> anyhow::Result<(Vec<Cmd>, Vec<pass::Rebuild>)> {
         let s = self.aero.windows()?;
         let details = if r.templates.is_empty() { vec![] } else { self.aero.window_details()? };
-        Ok(pass::dry_run(r, &s, ds, pinned, plans, &self.persisted.template_records, &details))
+        Ok(pass::dry_run(r, &s, ds, pinned, plans, &self.persisted.template_records, &details, &[], &BTreeSet::new()))
     }
 
     /// The converge plans a pass would run now, against a fresh window read: while inert only
@@ -1167,7 +1169,8 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let views = template::view(&r.templates, &self.persisted.template_records, &self.persisted.pinned_names(), &at, &ds, wins.as_deref().unwrap_or_default());
+            let (pinned, g) = (self.persisted.pinned_names(), &self.aero.guard);
+            let views = template::view(&r.templates, &self.persisted.template_records, &pinned, &g.owned(), &|t| g.line(t, &pinned), &at, &ds, wins.as_deref().unwrap_or_default());
             text.push_str(&render::workspace_template(&views, note.as_deref()));
             j["workspace_template"] = json!({ "state": state, "inert": self.inert, "workspaces": views });
         }
@@ -1249,7 +1252,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         let (Ok(s), Ok(details)) = (self.aero.windows(), self.aero.window_details()) else {
             return BTreeMap::new();
         };
-        pass::plan_rebuilds(r, &s, &self.persisted.pinned_names(), &self.persisted.template_records, &details)
+        pass::plan_rebuilds(r, &s, &self.persisted.pinned_names(), &self.persisted.template_records, &details, &self.aero.guard.owned())
             .into_iter()
             .filter_map(|b| (b.why == Some(template::Pending::TreeDrifted)).then(|| (b.workspace, template::reason(template::Pending::TreeDrifted, b.drift.as_ref()))))
             .collect()
@@ -1337,7 +1340,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         }
         let t = d.template.clone();
         let details = self.aero.window_details().map_err(fmt_err)?;
-        let planned = pass::Rebuild::of(&t, &details, &self.persisted.template_records).cmds;
+        let planned = pass::Rebuild::of(&t, &details, &self.persisted.template_records, false).cmds;
         // No tiled window: nothing to build, and the record stays (V41: an empty workspace keeps it).
         let cmds = if dry_run || planned.is_empty() || self.observe {
             if self.observe && !dry_run && !planned.is_empty() {
@@ -1915,7 +1918,7 @@ mod tests {
         let saved = Persisted::load(&d.path().join("state.json"));
         assert!(saved.exclusive_tiling.records.contains_key("T"));
         // You tile it back by hand; the daemon restarts with the same rule.
-        let mut fake = std::mem::replace(&mut w.aero, docked());
+        let mut fake = std::mem::replace(&mut w.aero.inner, docked());
         fake.run(&Cmd::Tile { id: 105 }).unwrap();
         fake.log.clear();
         let mut w2 = Worker::new(fake, all_screens(), d.path().join("cfg.toml"), d.path().join("state.json"), true, false);

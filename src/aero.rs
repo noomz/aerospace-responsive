@@ -310,6 +310,10 @@ pub trait Aero {
     /// `aerospace subscribe window-moved window-closed window-detected`, its output fed to `sink` from a
     /// reader thread until the child ends.
     fn subscribe(&mut self, sink: Sink) -> Result<Subscription>;
+    /// The template store's guard, when this `Aero` carries one (`native::Guarded`).
+    fn guard(&mut self) -> Option<&mut crate::native::Guard> {
+        None
+    }
 }
 
 /// Spawns `aerospace` from PATH (the LaunchAgent sets PATH; see install.rs).

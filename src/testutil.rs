@@ -384,6 +384,8 @@ pub struct FakeAero {
     pub native: Option<FakeNative>,
     /// Make `list-workspace-templates` fail without saying anything about support (V58 Unknown).
     pub fail_templates: bool,
+    /// AeroSpace restarts as this server instance right before the next push lands.
+    pub restart_on_push: Option<String>,
     /// Names of the built-in and portrait monitors, for a template's monitor condition.
     builtin: BTreeSet<String>,
     portrait: BTreeSet<String>,
@@ -428,6 +430,7 @@ impl FakeAero {
             fail_subscribe: false,
             native: None,
             fail_templates: false,
+            restart_on_push: None,
             builtin: ds.iter().filter(|d| d.builtin()).map(|d| d.aero_name.clone()).collect(),
             portrait: ds.iter().filter(|d| d.portrait()).map(|d| d.aero_name.clone()).collect(),
         }
@@ -500,6 +503,9 @@ impl FakeAero {
 
     /// `setWorkspaceTemplate`: every check before any change, with the fork's stderr.
     fn set_template(&mut self, ws: &str, p: &Payload) -> Result<(), String> {
+        if let (Some(instance), Some(native)) = (self.restart_on_push.take(), self.native.as_mut()) {
+            *native = FakeNative { instance, store: Default::default() };
+        }
         let Some(native) = self.native.as_mut() else { return Err("Unrecognized subcommand 'set-workspace-template'".into()) };
         if p.version != 1 {
             return Err(format!("Unsupported template version {}. Supported version: 1", p.version));

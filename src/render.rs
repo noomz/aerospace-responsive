@@ -264,6 +264,7 @@ pub fn workspace_template(views: &[crate::template::View], state: Option<&str>) 
         };
         let _ = writeln!(o, "  {:<4} root {}{when}   [{}]   {on}", v.workspace, v.root, v.source);
         let _ = writeln!(o, "       record: {}", v.record);
+        let _ = writeln!(o, "       native: {}", v.native);
         o.push_str("       tree:\n");
         let label = |r: &crate::template::Row| {
             let text = if r.label.chars().count() > APP_W { format!("{}…", r.label.chars().take(APP_W - 1).collect::<String>()) } else { r.label.clone() };
@@ -576,11 +577,12 @@ exclusive-tiling:
         records.insert("C".into(), crate::template::wanted(t, &wins));
         let on = |m: u32| BTreeMap::from([("C".to_string(), m)]);
         let none = BTreeSet::new();
-        let text = workspace_template(&crate::template::view(&r.templates, &records, &none, &on(2), &ds, &wins), None);
+        let text = workspace_template(&crate::template::view(&r.templates, &records, &none, &none, &|_| "absent".into(), &on(2), &ds, &wins), None);
         let want = "\
 workspace-template:
   C    root h   when builtin   [top-level #1]   on Built-in Retina Display: applies
        record: up to date
+       native: absent
        tree:
          1 jp.naver.line.mac                 44 LINE
          2 v
@@ -592,7 +594,7 @@ workspace-template:
 ";
         assert_eq!(text, want, "\n{text}");
         // Off its monitor, pinned, or after an edit: the record line says which.
-        let views = |m, pinned: &BTreeSet<String>, recs: &TemplateRecords| crate::template::view(&r.templates, recs, pinned, &on(m), &ds, &wins);
+        let views = |m, pinned: &BTreeSet<String>, recs: &TemplateRecords| crate::template::view(&r.templates, recs, pinned, &BTreeSet::new(), &|_| "absent".into(), &on(m), &ds, &wins);
         let off = workspace_template(&views(3, &none, &records), Some("inert: aerospace subscribe exited 2"));
         assert!(off.starts_with("workspace-template: (inert: aerospace subscribe exited 2)\n"), "{off}");
         assert!(off.contains("on LEN T23i-10 (1): not applied\n       record: not applied: when does not match LEN T23i-10 (1)\n"), "{off}");
@@ -608,13 +610,18 @@ workspace-template:
         // pass judges it (no rebuild).
         let mut moved = wins.clone();
         moved[1].layout = "h_tiles".into();
-        let v = crate::template::view(&r.templates, &records, &none, &on(2), &ds, &moved);
+        let v = crate::template::view(&r.templates, &records, &none, &none, &|_| "absent".into(), &on(2), &ds, &moved);
         assert_eq!(v[0].record, "pending: tree drifted (IGCL: v_tiles wanted, h_tiles live)");
         assert_eq!(v[0].drift.as_ref().map(|d| d.id), Some(10));
         assert!(workspace_template(&v, None).contains("       record: pending: tree drifted (IGCL: v_tiles wanted, h_tiles live)\n"));
         let mut stuck = records.clone();
         stuck.get_mut("C").unwrap().stuck = true;
-        let v = crate::template::view(&r.templates, &stuck, &none, &on(2), &ds, &moved);
+        let v = crate::template::view(&r.templates, &stuck, &none, &none, &|_| "absent".into(), &on(2), &ds, &moved);
         assert_eq!((v[0].record.as_str(), v[0].drift.is_none()), ("up to date", true));
+        // V61 c: AeroSpace owns C, so drift is not judged there; its native line says so.
+        let owned = BTreeSet::from(["C".to_string()]);
+        let v = crate::template::view(&r.templates, &records, &none, &owned, &|_| "owned (generation 3)".into(), &on(2), &ds, &moved);
+        assert_eq!((v[0].record.as_str(), v[0].drift.is_none()), ("up to date", true));
+        assert!(workspace_template(&v, None).contains("       record: up to date\n       native: owned (generation 3)\n"));
     }
 }

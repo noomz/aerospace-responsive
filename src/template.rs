@@ -296,14 +296,14 @@ pub fn reason(why: Pending, first: Option<&Drift>) -> String {
 }
 
 /// The single owner of "would a pass rebuild `t` now" (V40 a, d): the record compare (V41),
-/// else drift (V56) unless the record is marked stuck. `wins` = `t`'s workspace windows,
-/// `want` = `wanted(t, wins)`. Returns the reason and, for drift, the first drifted window in
-/// `drift`'s depth-first order.
-pub fn judge(t: &Template, wins: &[WinInfo], have: Option<&TemplateRecord>, want: &TemplateRecord) -> (Option<Pending>, Option<Drift>) {
+/// else drift (V56) unless the record is marked stuck or AeroSpace owns the workspace
+/// (`owned`, V61 c). `wins` = `t`'s workspace windows, `want` = `wanted(t, wins)`. Returns the
+/// reason and, for drift, the first drifted window in `drift`'s depth-first order.
+pub fn judge(t: &Template, wins: &[WinInfo], have: Option<&TemplateRecord>, want: &TemplateRecord, owned: bool) -> (Option<Pending>, Option<Drift>) {
     if let Some(p) = pending(have, want) {
         return (Some(p), None);
     }
-    if have.is_some_and(|h| h.stuck) {
+    if owned || have.is_some_and(|h| h.stuck) {
         return (None, None);
     }
     match drift(t, wins).into_iter().next() {
@@ -447,6 +447,9 @@ pub struct View {
     pub record: String,
     /// V56: the first drifted window while `record` is `pending: tree drifted`.
     pub drift: Option<Drift>,
+    /// I.nat.cli.explain: `owned (generation G)` | `not exported: title slot` | `not exported:
+    /// when <pred>` | `not owned: <why>` | `absent` | `unknown`.
+    pub native: String,
     pub tree: Vec<Row>,
     pub rest: Vec<Win>,
 }
@@ -471,10 +474,15 @@ pub struct Win {
 
 /// Every effective template against where its workspace is now. `monitor_of` = each
 /// workspace's monitor id (AeroSpace's workspace rows, so an empty workspace has one too).
+/// `owned` = the workspaces AeroSpace holds the template of (V60); `native` = each template's
+/// `native:` line (I.nat.cli.explain).
+#[allow(clippy::too_many_arguments)]
 pub fn view(
     decisions: &[crate::rules::TemplateDecision],
     records: &TemplateRecords,
     pinned: &std::collections::BTreeSet<String>,
+    owned: &std::collections::BTreeSet<String>,
+    native: &dyn Fn(&Template) -> String,
     monitor_of: &BTreeMap<String, u32>,
     displays: &[crate::display::Display],
     details: &[WinInfo],
@@ -511,7 +519,7 @@ pub fn view(
             } else if pinned.contains(&t.workspace) {
                 ("not applied: pinned".into(), None)
             } else {
-                let (why, first) = judge(t, &wins, records.get(&t.workspace), &want);
+                let (why, first) = judge(t, &wins, records.get(&t.workspace), &want, owned.contains(&t.workspace));
                 (why.map_or("up to date".into(), |p| format!("pending: {}", reason(p, first.as_ref()))), first)
             };
             let mut tree = vec![];
@@ -526,6 +534,7 @@ pub fn view(
                 applies: when_ok && !pinned.contains(&t.workspace),
                 record,
                 drift,
+                native: native(t),
                 tree,
                 rest: a.rest.iter().map(|&id| win(id)).collect(),
             }

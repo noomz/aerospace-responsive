@@ -3,6 +3,7 @@
 //! no commands, so repetition can never destroy manual sizing.
 
 use crate::aero::{Aero, Cmd, monitor_target};
+use crate::native::{self, Exported, Native, Probe, Synced};
 use crate::display::Display;
 use crate::rules::Resolved;
 use crate::state::{TemplateRecord, TemplateRecords, TilingMemory};
@@ -124,7 +125,9 @@ fn drifted(before: &Snapshot, after: &Snapshot) -> Vec<String> {
 /// What a pass would issue if every move lands (`reconcile --dry-run`, observe mode), in pass
 /// order (V44): placement, the pending exclusive-tiling `converge` plans, template rebuilds, layout.
 /// `records` + `details` (one read of every window) feed the rebuilds, judged on the tiled set
-/// the converge would leave. Also returns the rebuilds, each with commands.
+/// the converge would leave. `pushes` = the template sync's (V59), sent before the rebuilds;
+/// `owned` rebuild with one `--apply` (V61 b). Also returns the rebuilds, each with commands.
+#[allow(clippy::too_many_arguments)]
 pub fn dry_run(
     r: &Resolved,
     s: &Snapshot,
@@ -133,6 +136,8 @@ pub fn dry_run(
     converge: &[Plan],
     records: &TemplateRecords,
     details: &[WinInfo],
+    pushes: &[Cmd],
+    owned: &BTreeSet<String>,
 ) -> (Vec<Cmd>, Vec<Rebuild>) {
     let moves = plan_placement(r, s, ds);
     let mut landed = s.clone();
@@ -157,10 +162,10 @@ pub fn dry_run(
     let mut records = records.clone();
     let converged: BTreeSet<String> = converge.iter().filter(|p| !p.steps.is_empty()).map(|p| p.workspace.clone()).collect();
     settle_records(r, &landed, pinned, &converged, &mut records);
-    let rebuilds: Vec<Rebuild> = plan_rebuilds(r, &landed, pinned, &records, &details).into_iter().filter(|b| !b.cmds.is_empty()).collect();
+    let rebuilds: Vec<Rebuild> = plan_rebuilds(r, &landed, pinned, &records, &details, owned).into_iter().filter(|b| !b.cmds.is_empty()).collect();
     let layout = plan_layout(r, &landed, pinned);
     let conv = converge.iter().flat_map(|p| p.steps.iter().map(|(c, _)| c.clone()));
-    let cmds = moves.into_iter().chain(conv).chain(rebuilds.iter().flat_map(|b| b.cmds.clone())).chain(layout).collect();
+    let cmds = moves.into_iter().chain(conv).chain(pushes.iter().cloned()).chain(rebuilds.iter().flat_map(|b| b.cmds.clone())).chain(layout).collect();
     (cmds, rebuilds)
 }
 
@@ -244,12 +249,18 @@ pub struct Rebuild {
 }
 
 impl Rebuild {
-    /// `t` over its tiled windows in `details` (one read of every window).
-    pub fn of(t: &template::Template, details: &[WinInfo], records: &TemplateRecords) -> Self {
+    /// `t` over its tiled windows in `details` (one read of every window). An `owned` workspace
+    /// (V60) rebuilds with one `--apply`: AeroSpace builds the tree (V61 b).
+    pub fn of(t: &template::Template, details: &[WinInfo], records: &TemplateRecords, owned: bool) -> Self {
         let wins = on(&t.workspace, details);
         let record = template::wanted(t, &wins);
-        let (why, drift) = template::judge(t, &wins, records.get(&t.workspace), &record);
-        Rebuild { workspace: t.workspace.clone(), why, drift, cmds: template::rebuild(t, &wins), record }
+        let (why, drift) = template::judge(t, &wins, records.get(&t.workspace), &record, owned);
+        let cmds = match owned {
+            true if wins.iter().any(WinInfo::tiled) => vec![Cmd::ApplyTemplate { ws: t.workspace.clone() }],
+            true => vec![],
+            false => template::rebuild(t, &wins),
+        };
+        Rebuild { workspace: t.workspace.clone(), why, drift, cmds, record }
     }
 }
 
@@ -273,12 +284,23 @@ fn mark_stuck(r: &Resolved, rebuilt: &[String], details: &[WinInfo], records: &m
 }
 
 /// V42, V56: in a verify-only pass a drifted tree is a mismatch, so the one re-pass rebuilds it.
-/// Only drift: a record that differs is a full pass's business.
-pub fn drift_mismatches(r: &Resolved, s: &Snapshot, pinned: &BTreeSet<String>, records: &TemplateRecords, details: &[WinInfo]) -> Vec<String> {
-    plan_rebuilds(r, s, pinned, records, details)
+/// V61 e: so is an owned workspace with no record (unlock while it was elsewhere), so the re-pass
+/// sends `--apply`. A record that differs otherwise is a full pass's business.
+pub fn template_mismatches(
+    r: &Resolved,
+    s: &Snapshot,
+    pinned: &BTreeSet<String>,
+    records: &TemplateRecords,
+    details: &[WinInfo],
+    owned: &BTreeSet<String>,
+) -> Vec<String> {
+    plan_rebuilds(r, s, pinned, records, details, owned)
         .into_iter()
-        .filter(|b| b.why == Some(template::Pending::TreeDrifted))
-        .map(|b| format!("workspace {} tree drifted", b.workspace))
+        .filter_map(|b| match b.why {
+            Some(template::Pending::TreeDrifted) => Some(format!("workspace {} tree drifted", b.workspace)),
+            Some(template::Pending::FirstRun) if owned.contains(&b.workspace) => Some(format!("workspace {} template not applied", b.workspace)),
+            _ => None,
+        })
         .collect()
 }
 
@@ -291,14 +313,15 @@ pub fn settle_records(r: &Resolved, s: &Snapshot, pinned: &BTreeSet<String>, con
 }
 
 /// Step 3c's decision (V40 a, d, V42): every applying template whose record differs from what a
-/// rebuild would leave, or whose tree drifted (V56), in template order. Records must be settled first.
-pub fn plan_rebuilds(r: &Resolved, s: &Snapshot, pinned: &BTreeSet<String>, records: &TemplateRecords, details: &[WinInfo]) -> Vec<Rebuild> {
+/// rebuild would leave, or whose tree drifted (V56, not for `owned`), in template order. Records
+/// must be settled first.
+pub fn plan_rebuilds(r: &Resolved, s: &Snapshot, pinned: &BTreeSet<String>, records: &TemplateRecords, details: &[WinInfo], owned: &BTreeSet<String>) -> Vec<Rebuild> {
     let applying = r.applying(s, pinned);
     r.templates
         .iter()
         .map(|d| &d.template)
         .filter(|t| applying.contains(&t.workspace))
-        .map(|t| Rebuild::of(t, details, records))
+        .map(|t| Rebuild::of(t, details, records, owned.contains(&t.workspace)))
         .filter(|b| b.why.is_some())
         .collect()
 }
@@ -327,6 +350,71 @@ pub fn run_rebuild(
         (true, true) => Rebuilt::Nothing,
         (true, false) => Rebuilt::Built,
     })
+}
+
+/// V61 b, V62: an owned workspace's rebuild, one `--apply`. A refusal is not a pass error: it
+/// leaves no record, says why, and the next trigger tries again (C30). True when it applied.
+pub fn run_apply(aero: &mut dyn Aero, b: Rebuild, records: &mut TemplateRecords, save: &mut dyn FnMut(&TemplateRecords), executed: &mut Vec<Executed>) -> bool {
+    let ws = b.workspace.clone();
+    let mut refused = None;
+    let done = template::execute(records, &ws, b.record, &b.cmds, save, |cmd| {
+        let (result, ms) = timed(aero, cmd);
+        executed.push(Executed { cmd: cmd.to_string(), error: result.clone().err(), ms });
+        refused = result.err();
+        Ok(refused.is_none())
+    });
+    if let Some(e) = refused {
+        crate::log!("template {ws}: AeroSpace did not apply: {e}");
+    }
+    matches!(done, Ok(true)) && !b.cmds.is_empty()
+}
+
+/// V59, V60: one probe, the pushes `plan_sync` asks for, then for the refused ones one fresh
+/// probe and one retry. A workspace is owned when AeroSpace holds what the daemon wants there.
+pub fn sync(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, executed: &mut Vec<Executed>) -> Synced {
+    let listing = match aero.templates() {
+        Probe::Present(l) => l,
+        Probe::Absent => return Synced { support: Native::Absent, ..Synced::default() },
+        Probe::Unknown(e) => {
+            crate::log!("workspace template: AeroSpace's template store did not answer; legacy path this pass: {e}");
+            return Synced::default();
+        }
+    };
+    let mut synced = Synced { support: Native::Present { instance: listing.server_instance.clone() }, ..Synced::default() };
+    for ws in wanted.keys() {
+        let held = listing.workspaces.iter().find(|s| &s.workspace == ws).map(|s| s.generation);
+        synced.owned.insert(ws.clone(), held.unwrap_or_default());
+    }
+    fn push(aero: &mut dyn Aero, pushes: Vec<native::Push>, synced: &mut Synced, executed: &mut Vec<Executed>) {
+        for p in pushes {
+            let (ws, generation) = (p.ws.clone(), p.payload.generation);
+            let cmd = Cmd::from(p);
+            let (result, ms) = timed(aero, &cmd);
+            executed.push(Executed { cmd: cmd.to_string(), error: result.clone().err(), ms });
+            match result {
+                Ok(()) => {
+                    synced.refused.remove(&ws);
+                    if let Some(g) = synced.owned.get_mut(&ws) {
+                        *g = generation;
+                    }
+                }
+                Err(e) => {
+                    synced.refused.insert(ws, e);
+                }
+            }
+        }
+    }
+    push(aero, native::plan_sync(wanted, &listing), &mut synced, executed);
+    if !synced.refused.is_empty() {
+        // V60: the instance or a generation moved under us; read again and retry once.
+        if let Probe::Present(fresh) = aero.templates() {
+            synced.support = Native::Present { instance: fresh.server_instance.clone() };
+            let retry = native::plan_sync(wanted, &fresh).into_iter().filter(|p| synced.refused.contains_key(&p.ws)).collect();
+            push(aero, retry, &mut synced, executed);
+        }
+    }
+    synced.owned.retain(|ws, _| !synced.refused.contains_key(ws));
+    synced
 }
 
 /// `mem` = persisted memory (`None` = no converge and no template rebuild at all); `live` = the
@@ -399,6 +487,20 @@ pub fn run_pass(
     // from what converge left, not from before it.
     let s_layout = if rep.converged.is_empty() { s1.clone() } else { aero.windows()? };
 
+    // 3c'. NATIVE SYNC (V59): before the template step, so it knows what AeroSpace owns. No probe
+    // once one said Absent (V58), until an AeroSocket edge resets the guard.
+    let owned = match aero.guard().map(|g| g.synced.support.clone()) {
+        Some(support) if support != Native::Absent => {
+            let wanted = native::wanted(r.templates.iter().map(|d| &d.template), pinned);
+            let synced = sync(aero, &wanted, &mut rep.executed);
+            let applies_on = r.templates.iter().map(|d| (d.template.workspace.clone(), d.monitors.clone())).collect();
+            let g = aero.guard().expect("checked above");
+            g.adopt(synced, applies_on);
+            g.owned()
+        }
+        _ => BTreeSet::new(),
+    };
+
     // 3c. TEMPLATE REBUILD (V40 a, d, V41, V42): after converge, so the tiled set is final.
     if let Some(m) = mem.as_mut() {
         if settle_records(r, &s_layout, pinned, &changed_tiling, m.templates) {
@@ -407,8 +509,18 @@ pub fn run_pass(
         if !r.applying(&s_layout, pinned).is_empty() {
             let details = aero.window_details()?;
             let mut redrift = vec![]; // V56: built for drift, so read again
-            for b in plan_rebuilds(r, &s_layout, pinned, m.templates, &details) {
+            for b in plan_rebuilds(r, &s_layout, pinned, m.templates, &details, &owned) {
                 let (ws, drift) = (b.workspace.clone(), b.why == Some(template::Pending::TreeDrifted));
+                if owned.contains(&ws) {
+                    if abort.load(Ordering::SeqCst) {
+                        rep.aborted = true;
+                        return Ok(rep);
+                    }
+                    if run_apply(aero, b, m.templates, m.save, &mut rep.executed) {
+                        rep.rebuilt.push(ws);
+                    }
+                    continue;
+                }
                 match run_rebuild(aero, b, m.templates, m.save, abort, &mut rep.executed)? {
                     Rebuilt::Aborted => {
                         rep.aborted = true;
@@ -681,7 +793,7 @@ mod tests {
         let mut f = docked();
         let ds = desk3();
         let r = resolve(&cfg(), &ds, None);
-        let (predicted, _) = dry_run(&r, &f.windows().unwrap(), &ds, &BTreeSet::new(), &[], &TemplateRecords::new(), &[]);
+        let (predicted, _) = dry_run(&r, &f.windows().unwrap(), &ds, &BTreeSet::new(), &[], &TemplateRecords::new(), &[], &[], &BTreeSet::new());
         pass(&mut f, &[]);
         assert_eq!(predicted, f.log);
     }
@@ -878,7 +990,7 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         run_pass(f, &r, &ds, &pinned, abort, Some(mem), true)
     }
 
-    fn ok_pass(f: &mut FakeAero, cfg: &crate::config::Config, disk: &mut Disk, pinned: &[&str]) -> PassReport {
+    fn ok_pass(f: &mut dyn Aero, cfg: &crate::config::Config, disk: &mut Disk, pinned: &[&str]) -> PassReport {
         tpass(f, cfg, disk, pinned, &AtomicBool::new(false)).unwrap()
     }
 
@@ -1111,8 +1223,8 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         let r = resolve(&tpl_cfg(""), &desk3(), None);
         let pinned = BTreeSet::from(["C".to_string()]);
         let (s, d) = (f.windows().unwrap(), f.window_details().unwrap());
-        assert!(drift_mismatches(&r, &s, &pinned, &disk.records, &d).is_empty(), "nor a verify mismatch");
-        assert_eq!(drift_mismatches(&r, &s, &BTreeSet::new(), &disk.records, &d), ["workspace C tree drifted"]);
+        assert!(template_mismatches(&r, &s, &pinned, &disk.records, &d, &BTreeSet::new()).is_empty(), "nor a verify mismatch");
+        assert_eq!(template_mismatches(&r, &s, &BTreeSet::new(), &disk.records, &d, &BTreeSet::new()), ["workspace C tree drifted"]);
     }
 
     #[test]
@@ -1212,14 +1324,147 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         let plans: Vec<Plan> =
             tiling::plan_converge(&r.exclusive_tiling, &TilingMemory::default(), &details).into_iter().filter(|p| tiling::runnable(p, true)).collect();
         let mut disk = Disk::default();
-        let (predicted, rebuilds) = dry_run(&r, &f.windows().unwrap(), &ds, &BTreeSet::new(), &plans, &disk.records, &details);
+        let (predicted, rebuilds) = dry_run(&r, &f.windows().unwrap(), &ds, &BTreeSet::new(), &plans, &disk.records, &details, &[], &BTreeSet::new());
         assert_eq!(rebuilds.len(), 1);
         assert_eq!(rebuilds[0].why, Some(template::Pending::FirstRun));
         assert_eq!(rebuilds[0].record.slots["2.2"], Vec::<u32>::new(), "Messenger floats before the rebuild");
         ok_pass(&mut f, &cfg, &mut disk, &[]);
         assert_eq!(predicted, f.log);
         assert_eq!(disk.records["C"], rebuilds[0].record);
-        let (cmds, rebuilds) = dry_run(&r, &f.windows().unwrap(), &ds, &BTreeSet::new(), &[], &disk.records, &f.window_details().unwrap());
+        let (cmds, rebuilds) = dry_run(&r, &f.windows().unwrap(), &ds, &BTreeSet::new(), &[], &disk.records, &f.window_details().unwrap(), &[], &BTreeSet::new());
         assert!(cmds.is_empty() && rebuilds.is_empty(), "steady state: {cmds:?}");
+    }
+
+    // ---------- native workspace templates (T50) ----------
+
+    /// `tpl_fake` on a fork AeroSpace that holds templates, behind the guard.
+    fn native_fake(monitor: u32) -> native::Guarded<FakeAero> {
+        native::Guarded::new(tpl_fake(monitor).with_native("S1"))
+    }
+
+    /// Tree commands on `C`: everything a legacy writer sends there (V63).
+    fn tree_cmds_on_c(log: &[Cmd]) -> Vec<&Cmd> {
+        log.iter()
+            .filter(|c| match c {
+                Cmd::Flatten { ws } | Cmd::Layout { ws, .. } | Cmd::LayoutKind { ws, .. } => ws == "C",
+                Cmd::MoveWindow { .. } | Cmd::JoinWith { .. } => true,
+                _ => false,
+            })
+            .collect()
+    }
+
+    fn applies(log: &[Cmd]) -> usize {
+        log.iter().filter(|c| matches!(c, Cmd::ApplyTemplate { ws } if ws == "C")).count()
+    }
+
+    #[test]
+    fn v59_the_first_pass_pushes_then_applies_and_the_next_pass_sends_nothing() {
+        let mut f = native_fake(2);
+        let mut disk = Disk::default();
+        let rep = ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
+        assert!(matches!(&f.log[..], [Cmd::PushTemplate { ws, payload }, Cmd::ApplyTemplate { .. }] if ws == "C" && payload.generation == 0 && payload.server_instance == "S1"), "{:?}", f.log);
+        assert!(tree_cmds_on_c(&f.log).is_empty(), "{:?}", f.log);
+        assert_eq!(f.tree("C"), built(), "AeroSpace built it");
+        assert_eq!((rep.rebuilt.as_slice(), f.guard.owned().len()), (["C".to_string()].as_slice(), 1));
+        assert!(disk.records.contains_key("C"), "the record follows the --apply (V61 b)");
+        f.log.clear();
+        ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
+        assert!(f.log.is_empty(), "stored = wanted and record equal: {:?}", f.log);
+        assert_eq!(f.guard.line(&resolve(&tpl_cfg(""), &desk3(), None).templates[0].template, &BTreeSet::new()), "owned (generation 0)");
+    }
+
+    #[test]
+    fn v60_a_push_refused_once_rereads_and_retries_with_the_fresh_instance() {
+        let mut f = native_fake(2);
+        f.restart_on_push = Some("S2".into());
+        let mut disk = Disk::default();
+        ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
+        let pushes: Vec<&Cmd> = f.log.iter().filter(|c| matches!(c, Cmd::PushTemplate { .. })).collect();
+        assert!(matches!(pushes[..], [Cmd::PushTemplate { payload: a, .. }, Cmd::PushTemplate { payload: b, .. }] if a.server_instance == "S1" && b.server_instance == "S2"), "{pushes:?}");
+        assert_eq!(f.guard.synced.support, Native::Present { instance: "S2".into() });
+        assert!(f.guard.owned().contains("C") && tree_cmds_on_c(&f.log).is_empty(), "{:?}", f.log);
+    }
+
+    #[test]
+    fn v60_a_push_refused_twice_leaves_the_workspace_on_the_legacy_path() {
+        let mut f = native::Guarded::new(Trip { f: tpl_fake(2).with_native("S1"), on: |c| matches!(c, Cmd::PushTemplate { .. }), trap: Trap::Fail, abort: None });
+        let mut disk = Disk::default();
+        ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
+        assert_eq!(f.f.log.iter().filter(|c| matches!(c, Cmd::PushTemplate { .. })).count(), 0, "the trap refuses before the fake sees it");
+        assert!(f.guard.owned().is_empty());
+        assert_eq!(f.guard.synced.refused["C"], "Invalid window-id");
+        assert!(template_cmds(&f.f.log) > 0 && applies(&f.f.log) == 0, "legacy recipe: {:?}", f.f.log);
+        assert_eq!(f.f.tree("C"), built());
+    }
+
+    #[test]
+    fn v61_dock_undock_dock_sends_one_apply_per_return_and_no_tree_command_while_owned() {
+        let mut f = native_fake(2);
+        let mut disk = Disk::default();
+        ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
+        for round in 0..2 {
+            // Docked: C sits on the portrait, where its `when` fails and the [[layout]] rule flattens it.
+            f.run(&Cmd::Move { ws: "C".into(), monitor: 1, target: "1".into() }).unwrap();
+            f.log.clear();
+            ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
+            assert!(!disk.records.contains_key("C"), "round {round}: stale record dropped (V41)");
+            assert_eq!(applies(&f.log), 0, "round {round}: {:?}", f.log);
+            assert!(f.guard.owned().contains("C"), "AeroSpace still holds it; its monitor condition is unmet");
+            // Undocked: back on the built-in. AeroSpace does not re-project a return by itself.
+            f.run(&Cmd::Move { ws: "C".into(), monitor: 2, target: "2".into() }).unwrap();
+            f.log.clear();
+            ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
+            assert_eq!(applies(&f.log), 1, "round {round}: one --apply per return: {:?}", f.log);
+            assert!(tree_cmds_on_c(&f.log).is_empty(), "round {round}: {:?}", f.log);
+            assert_eq!(f.tree("C"), built(), "round {round}");
+            assert!(disk.records.contains_key("C"));
+        }
+    }
+
+    #[test]
+    fn v62_a_refused_apply_is_not_a_pass_error_and_the_next_trigger_tries_again() {
+        let mut f = native::Guarded::new(Trip { f: tpl_fake(2).with_native("S1"), on: |c| matches!(c, Cmd::ApplyTemplate { .. }), trap: Trap::Fail, abort: None });
+        let mut disk = Disk::default();
+        let rep = tpass(&mut f, &tpl_cfg(""), &mut disk, &[], &AtomicBool::new(false)).expect("V62: not a pass error");
+        assert!(rep.mismatches.is_empty() && rep.rebuilt.is_empty(), "{rep:?}");
+        assert!(rep.executed.iter().any(|e| e.cmd.ends_with("--apply") && e.error.is_some()));
+        assert!(!disk.records.contains_key("C"), "no record");
+        let again = ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
+        assert_eq!(again.executed.iter().filter(|e| e.cmd.ends_with("--apply")).count(), 1, "C30: no timer, the next pass tries once more: {:?}", again.executed);
+        assert!(tree_cmds_on_c(&f.f.log).is_empty(), "{:?}", f.f.log);
+    }
+
+    #[test]
+    fn v61_owned_drift_is_not_judged_and_a_missing_record_is_a_verify_mismatch() {
+        let mut f = native_fake(2);
+        let mut disk = Disk::default();
+        ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
+        // A hand regroup: AeroSpace keeps it until the next arrival (C28).
+        f.set_tree("C", &Tree::Split(Axis::V, vec![Tree::Win(44), Tree::Win(10), Tree::Win(49)]), 10);
+        f.log.clear();
+        ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
+        assert!(f.log.is_empty(), "V61 c: {:?}", f.log);
+        let (r, owned) = (resolve(&tpl_cfg(""), &desk3(), None), f.guard.owned());
+        let (s, d) = (f.windows().unwrap(), f.window_details().unwrap());
+        assert!(template_mismatches(&r, &s, &BTreeSet::new(), &disk.records, &d, &owned).is_empty());
+        disk.records.clear();
+        assert_eq!(template_mismatches(&r, &s, &BTreeSet::new(), &disk.records, &d, &owned), ["workspace C template not applied"], "V61 e");
+    }
+
+    #[test]
+    fn v66_absent_or_unknown_support_runs_the_legacy_pass_command_for_command() {
+        let legacy = {
+            let mut f = tpl_fake(2);
+            ok_pass(&mut f, &tpl_cfg(""), &mut Disk::default(), &[]);
+            f.log
+        };
+        assert!(template_cmds(&legacy) > 0, "the scenario rebuilds: {legacy:?}");
+        let mut absent = native::Guarded::new(tpl_fake(2));
+        ok_pass(&mut absent, &tpl_cfg(""), &mut Disk::default(), &[]);
+        assert_eq!((&absent.log, &absent.guard.synced.support), (&legacy, &Native::Absent));
+        let mut unknown = native::Guarded::new(tpl_fake(2).with_native("S1"));
+        unknown.fail_templates = true;
+        ok_pass(&mut unknown, &tpl_cfg(""), &mut Disk::default(), &[]);
+        assert_eq!((&unknown.log, &unknown.guard.synced.support), (&legacy, &Native::Unknown));
     }
 }
