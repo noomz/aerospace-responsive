@@ -1389,13 +1389,13 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         let result = self.sync_now();
         let synced = &self.aero.guard.synced;
         let kept = match result {
-            Err(e) => Some(format!("AeroSpace may still hold {ws}'s template: {e}")),
+            Err(e) => Some(format!("AeroSpace may still hold {ws}'s template: {e}; the next pass tries again")),
             Ok(()) if synced.exhausted.contains(&ws) => Some(format!("AeroSpace still holds {ws}'s template: its generation is exhausted")),
-            Ok(()) => synced.refused.get(&ws).map(|e| format!("AeroSpace still holds {ws}'s template: {e}")),
+            Ok(()) => synced.refused.get(&ws).map(|e| format!("AeroSpace still holds {ws}'s template: {e}; the next pass tries again")),
         };
         Ok(match kept {
             None => Response::ok(text, Value::Null),
-            Some(why) => Response { exit: 4, text: format!("{text}{why}; the next pass clears it\n"), json: Value::Null },
+            Some(why) => Response { exit: 4, text: format!("{text}{why}\n"), json: Value::Null },
         })
     }
 
