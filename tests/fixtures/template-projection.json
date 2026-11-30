@@ -1,0 +1,985 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "windows of one app fill the first matching slot, lowest id first",
+      "template": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "slot",
+            "app-bundle-id": "m"
+          },
+          {
+            "type": "slot",
+            "app-bundle-id": "m"
+          }
+        ]
+      },
+      "windows": [
+        {
+          "id": 1,
+          "app": "m"
+        },
+        {
+          "id": 2,
+          "app": "m"
+        },
+        {
+          "id": 3,
+          "app": "m"
+        }
+      ],
+      "expected": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "window",
+            "window-id": 1
+          },
+          {
+            "type": "window",
+            "window-id": 2
+          },
+          {
+            "type": "window",
+            "window-id": 3
+          }
+        ]
+      }
+    },
+    {
+      "name": "a nested slot comes before a later top-level one",
+      "template": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "slot",
+                "app-bundle-id": "x"
+              },
+              {
+                "type": "slot",
+                "app-bundle-id": "m"
+              }
+            ]
+          },
+          {
+            "type": "slot",
+            "app-bundle-id": "m"
+          }
+        ]
+      },
+      "windows": [
+        {
+          "id": 1,
+          "app": "m"
+        },
+        {
+          "id": 2,
+          "app": "x"
+        }
+      ],
+      "expected": {
+        "type": "split",
+        "orientation": "v",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "window",
+            "window-id": 2
+          },
+          {
+            "type": "window",
+            "window-id": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "rest windows go to the end of the root",
+      "template": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "slot",
+            "app-bundle-id": "a"
+          },
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "slot",
+                "app-bundle-id": "b"
+              },
+              {
+                "type": "slot",
+                "app-bundle-id": "c"
+              }
+            ]
+          }
+        ]
+      },
+      "windows": [
+        {
+          "id": 1,
+          "app": "a"
+        },
+        {
+          "id": 2,
+          "app": "y"
+        },
+        {
+          "id": 5,
+          "app": "b"
+        },
+        {
+          "id": 6,
+          "app": "c"
+        },
+        {
+          "id": 7,
+          "app": "z"
+        },
+        {
+          "id": 8,
+          "app": "NULL-APP-BUNDLE-ID"
+        }
+      ],
+      "expected": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "window",
+            "window-id": 1
+          },
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "window",
+                "window-id": 5
+              },
+              {
+                "type": "window",
+                "window-id": 6
+              }
+            ]
+          },
+          {
+            "type": "window",
+            "window-id": 2
+          },
+          {
+            "type": "window",
+            "window-id": 7
+          },
+          {
+            "type": "window",
+            "window-id": 8
+          }
+        ]
+      }
+    },
+    {
+      "name": "many windows in a slot sit side by side",
+      "template": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "slot",
+            "app-bundle-id": "a"
+          },
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "slot",
+                "app-bundle-id": "b"
+              },
+              {
+                "type": "slot",
+                "app-bundle-id": "c"
+              }
+            ]
+          }
+        ]
+      },
+      "windows": [
+        {
+          "id": 1,
+          "app": "a"
+        },
+        {
+          "id": 4,
+          "app": "b"
+        },
+        {
+          "id": 5,
+          "app": "c"
+        },
+        {
+          "id": 9,
+          "app": "b"
+        }
+      ],
+      "expected": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "window",
+            "window-id": 1
+          },
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "window",
+                "window-id": 4
+              },
+              {
+                "type": "window",
+                "window-id": 9
+              },
+              {
+                "type": "window",
+                "window-id": 5
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "an empty split is dropped",
+      "template": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "slot",
+            "app-bundle-id": "a"
+          },
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "slot",
+                "app-bundle-id": "b"
+              },
+              {
+                "type": "slot",
+                "app-bundle-id": "c"
+              }
+            ]
+          },
+          {
+            "type": "slot",
+            "app-bundle-id": "d"
+          }
+        ]
+      },
+      "windows": [
+        {
+          "id": 1,
+          "app": "a"
+        },
+        {
+          "id": 4,
+          "app": "d"
+        }
+      ],
+      "expected": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "window",
+            "window-id": 1
+          },
+          {
+            "type": "window",
+            "window-id": 4
+          }
+        ]
+      }
+    },
+    {
+      "name": "a one-child split collapses",
+      "template": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "slot",
+            "app-bundle-id": "a"
+          },
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "slot",
+                "app-bundle-id": "b"
+              },
+              {
+                "type": "slot",
+                "app-bundle-id": "c"
+              }
+            ]
+          },
+          {
+            "type": "slot",
+            "app-bundle-id": "d"
+          }
+        ]
+      },
+      "windows": [
+        {
+          "id": 1,
+          "app": "a"
+        },
+        {
+          "id": 3,
+          "app": "c"
+        },
+        {
+          "id": 4,
+          "app": "d"
+        }
+      ],
+      "expected": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "window",
+            "window-id": 1
+          },
+          {
+            "type": "window",
+            "window-id": 3
+          },
+          {
+            "type": "window",
+            "window-id": 4
+          }
+        ]
+      }
+    },
+    {
+      "name": "a collapse exposes same-orientation nesting, which merges",
+      "template": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "slot",
+            "app-bundle-id": "a"
+          },
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "split",
+                "orientation": "h",
+                "layout": "tiles",
+                "children": [
+                  {
+                    "type": "slot",
+                    "app-bundle-id": "b"
+                  },
+                  {
+                    "type": "slot",
+                    "app-bundle-id": "c"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "slot",
+            "app-bundle-id": "d"
+          }
+        ]
+      },
+      "windows": [
+        {
+          "id": 1,
+          "app": "a"
+        },
+        {
+          "id": 2,
+          "app": "b"
+        },
+        {
+          "id": 3,
+          "app": "c"
+        },
+        {
+          "id": 4,
+          "app": "d"
+        }
+      ],
+      "expected": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "window",
+            "window-id": 1
+          },
+          {
+            "type": "window",
+            "window-id": 2
+          },
+          {
+            "type": "window",
+            "window-id": 3
+          },
+          {
+            "type": "window",
+            "window-id": 4
+          }
+        ]
+      }
+    },
+    {
+      "name": "a collapsed split merges into the split two levels up",
+      "template": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "slot",
+            "app-bundle-id": "a"
+          },
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "split",
+                "orientation": "h",
+                "layout": "tiles",
+                "children": [
+                  {
+                    "type": "split",
+                    "orientation": "v",
+                    "layout": "tiles",
+                    "children": [
+                      {
+                        "type": "slot",
+                        "app-bundle-id": "b"
+                      },
+                      {
+                        "type": "slot",
+                        "app-bundle-id": "c"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "type": "slot",
+                "app-bundle-id": "d"
+              }
+            ]
+          }
+        ]
+      },
+      "windows": [
+        {
+          "id": 1,
+          "app": "a"
+        },
+        {
+          "id": 2,
+          "app": "b"
+        },
+        {
+          "id": 3,
+          "app": "c"
+        },
+        {
+          "id": 4,
+          "app": "d"
+        }
+      ],
+      "expected": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "window",
+            "window-id": 1
+          },
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "window",
+                "window-id": 2
+              },
+              {
+                "type": "window",
+                "window-id": 3
+              },
+              {
+                "type": "window",
+                "window-id": 4
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "an opposite-orientation child stays nested",
+      "template": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "slot",
+            "app-bundle-id": "a"
+          },
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "split",
+                "orientation": "h",
+                "layout": "tiles",
+                "children": [
+                  {
+                    "type": "slot",
+                    "app-bundle-id": "b"
+                  }
+                ]
+              },
+              {
+                "type": "split",
+                "orientation": "h",
+                "layout": "tiles",
+                "children": [
+                  {
+                    "type": "slot",
+                    "app-bundle-id": "c"
+                  },
+                  {
+                    "type": "slot",
+                    "app-bundle-id": "e"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "windows": [
+        {
+          "id": 1,
+          "app": "a"
+        },
+        {
+          "id": 2,
+          "app": "b"
+        },
+        {
+          "id": 3,
+          "app": "c"
+        },
+        {
+          "id": 5,
+          "app": "e"
+        }
+      ],
+      "expected": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "window",
+            "window-id": 1
+          },
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "window",
+                "window-id": 2
+              },
+              {
+                "type": "split",
+                "orientation": "h",
+                "layout": "tiles",
+                "children": [
+                  {
+                    "type": "window",
+                    "window-id": 3
+                  },
+                  {
+                    "type": "window",
+                    "window-id": 5
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "the root takes the place of its only split",
+      "template": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "slot",
+            "app-bundle-id": "a"
+          },
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "slot",
+                "app-bundle-id": "b"
+              },
+              {
+                "type": "split",
+                "orientation": "h",
+                "layout": "tiles",
+                "children": [
+                  {
+                    "type": "slot",
+                    "app-bundle-id": "c"
+                  },
+                  {
+                    "type": "slot",
+                    "app-bundle-id": "d"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "windows": [
+        {
+          "id": 2,
+          "app": "b"
+        },
+        {
+          "id": 3,
+          "app": "c"
+        },
+        {
+          "id": 4,
+          "app": "d"
+        }
+      ],
+      "expected": {
+        "type": "split",
+        "orientation": "v",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "window",
+            "window-id": 2
+          },
+          {
+            "type": "split",
+            "orientation": "h",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "window",
+                "window-id": 3
+              },
+              {
+                "type": "window",
+                "window-id": 4
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a rest window keeps the root two-child, so no promotion",
+      "template": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "slot",
+            "app-bundle-id": "a"
+          },
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "slot",
+                "app-bundle-id": "b"
+              },
+              {
+                "type": "split",
+                "orientation": "h",
+                "layout": "tiles",
+                "children": [
+                  {
+                    "type": "slot",
+                    "app-bundle-id": "c"
+                  },
+                  {
+                    "type": "slot",
+                    "app-bundle-id": "d"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "windows": [
+        {
+          "id": 2,
+          "app": "b"
+        },
+        {
+          "id": 3,
+          "app": "c"
+        },
+        {
+          "id": 9,
+          "app": "z"
+        }
+      ],
+      "expected": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "window",
+                "window-id": 2
+              },
+              {
+                "type": "window",
+                "window-id": 3
+              }
+            ]
+          },
+          {
+            "type": "window",
+            "window-id": 9
+          }
+        ]
+      }
+    },
+    {
+      "name": "a single window",
+      "template": {
+        "type": "split",
+        "orientation": "v",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "split",
+            "orientation": "h",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "slot",
+                "app-bundle-id": "a"
+              },
+              {
+                "type": "slot",
+                "app-bundle-id": "b"
+              }
+            ]
+          }
+        ]
+      },
+      "windows": [
+        {
+          "id": 1,
+          "app": "b"
+        }
+      ],
+      "expected": {
+        "type": "split",
+        "orientation": "v",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "window",
+            "window-id": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "an empty workspace",
+      "template": {
+        "type": "split",
+        "orientation": "v",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "split",
+            "orientation": "h",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "slot",
+                "app-bundle-id": "a"
+              },
+              {
+                "type": "slot",
+                "app-bundle-id": "b"
+              }
+            ]
+          }
+        ]
+      },
+      "windows": [],
+      "expected": {
+        "type": "split",
+        "orientation": "v",
+        "layout": "tiles",
+        "children": []
+      }
+    },
+    {
+      "name": "the motivating case: C on the built-in",
+      "template": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "slot",
+            "app-bundle-id": "jp.naver.line.mac"
+          },
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "slot",
+                "app-bundle-id": "com.igcl.app"
+              },
+              {
+                "type": "slot",
+                "app-bundle-id": "com.google.Chrome.app.bbdeiblfgdokhlblpgeaokenkfknecgl"
+              }
+            ]
+          }
+        ]
+      },
+      "windows": [
+        {
+          "id": 10,
+          "app": "com.igcl.app"
+        },
+        {
+          "id": 44,
+          "app": "jp.naver.line.mac"
+        },
+        {
+          "id": 49,
+          "app": "com.google.Chrome.app.bbdeiblfgdokhlblpgeaokenkfknecgl"
+        }
+      ],
+      "expected": {
+        "type": "split",
+        "orientation": "h",
+        "layout": "tiles",
+        "children": [
+          {
+            "type": "window",
+            "window-id": 44
+          },
+          {
+            "type": "split",
+            "orientation": "v",
+            "layout": "tiles",
+            "children": [
+              {
+                "type": "window",
+                "window-id": 10
+              },
+              {
+                "type": "window",
+                "window-id": 49
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -195,6 +195,8 @@ pub enum Class {
     ExclusiveTiling,
     /// V56: one per template record marked stuck; follows the marks, not the pass.
     Template,
+    /// V60: one per template AeroSpace refused twice; replaced by every sync.
+    Native,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::io::{self, BufRead, BufReader, ErrorKind, Read};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -23,9 +23,14 @@ const SLOW_CALL: Duration = Duration::from_secs(1);
 
 /// `aerospace <args>`, killed if it has not exited within `CALL_DEADLINE`.
 pub fn aerospace<S: AsRef<str>>(args: &[S]) -> Result<Output> {
+    aerospace_stdin(args, None)
+}
+
+/// `aerospace <args>` with `stdin` piped to it, under the same deadline.
+fn aerospace_stdin<S: AsRef<str>>(args: &[S], stdin: Option<Vec<u8>>) -> Result<Output> {
     let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
     let started = Instant::now();
-    let out = bounded_output(Command::new("aerospace").args(&args), CALL_DEADLINE);
+    let out = bounded_output(Command::new("aerospace").args(&args), CALL_DEADLINE, stdin);
     let took = started.elapsed();
     if took >= SLOW_CALL {
         crate::log!("slow call: aerospace {} took {} ms", args.join(" "), took.as_millis());
@@ -37,10 +42,18 @@ pub fn aerospace<S: AsRef<str>>(args: &[S]) -> Result<Output> {
 }
 
 /// `Command::output` with a deadline: past it the child is killed and reaped, and the error
-/// is `ErrorKind::TimedOut`.
-fn bounded_output(cmd: &mut Command, deadline: Duration) -> io::Result<Output> {
+/// is `ErrorKind::TimedOut`. `stdin` is written on its own thread, so a child that never reads
+/// it cannot stall the caller past the deadline.
+fn bounded_output(cmd: &mut Command, deadline: Duration, stdin: Option<Vec<u8>>) -> io::Result<Output> {
     let end = Instant::now() + deadline;
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let input = if stdin.is_some() { Stdio::piped() } else { Stdio::null() };
+    let mut child = cmd.stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        // The child may exit before it reads; its answer says why, not this write.
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        });
+    }
     // Both pipes drain on their own threads, so a large listing can never fill one and stall
     // the child.
     let (tx, rx) = mpsc::channel();
@@ -95,6 +108,10 @@ pub enum Cmd {
     /// no-op success, which is what the ordering step relies on (V43).
     MoveWindow { id: u32, dir: Dir },
     JoinWith { id: u32, dir: Dir },
+    /// I.nat.push: `payload` goes to stdin as one JSON line.
+    PushTemplate { ws: String, payload: crate::native::Payload },
+    /// I.nat.apply: project the stored template onto `ws` now.
+    ApplyTemplate { ws: String },
     /// The only way AeroSpace picks up a changed `outer.top`: it reads its config on reload,
     /// and `--no-gui` keeps that silent (the daemon has no GUI to answer one).
     ReloadConfig,
@@ -120,6 +137,8 @@ impl Cmd {
                 vec![s("move"), s("--window-id"), id.to_string(), s("--boundaries"), s("workspace"), s("--boundaries-action"), s("stop"), s(dir.as_str())]
             }
             Cmd::JoinWith { id, dir } => vec![s("join-with"), s("--window-id"), id.to_string(), s(dir.as_str())],
+            Cmd::PushTemplate { ws, .. } => vec![s("set-workspace-template"), s("--workspace"), ws.clone(), s("--stdin")],
+            Cmd::ApplyTemplate { ws } => vec![s("set-workspace-template"), s("--workspace"), ws.clone(), s("--apply")],
             Cmd::ReloadConfig => vec![s("reload-config"), s("--no-gui")],
         }
     }
@@ -172,6 +191,9 @@ impl fmt::Display for Cmd {
             } else {
                 write!(f, " {a}")?;
             }
+        }
+        if let Cmd::PushTemplate { payload, .. } = self {
+            write!(f, " (generation {})", payload.generation)?;
         }
         Ok(())
     }
@@ -234,8 +256,10 @@ pub enum WindowEvent {
 }
 
 /// What `%{app-bundle-id}` prints for an app without one, so events and reads agree.
+pub(crate) const NULL_APP: &str = "NULL-APP-BUNDLE-ID";
+
 pub(crate) fn null_app() -> String {
-    "NULL-APP-BUNDLE-ID".into()
+    NULL_APP.into()
 }
 
 /// The window events in one line of `aerospace subscribe` output. The CLI prints each socket
@@ -281,11 +305,17 @@ pub trait Aero {
     /// Every window with app, title and layout: exclusive tiling's read, kept out of the
     /// pass snapshot so display passes never pay for titles.
     fn window_details(&mut self) -> Result<Vec<WinInfo>>;
+    /// I.nat.probe: the fork's template store, or why there is none.
+    fn templates(&mut self) -> crate::native::Probe;
     /// `Err` carries AeroSpace's stderr, e.g. a force-assignment refusal.
     fn run(&mut self, cmd: &Cmd) -> Result<(), String>;
     /// `aerospace subscribe window-moved window-closed window-detected`, its output fed to `sink` from a
     /// reader thread until the child ends.
     fn subscribe(&mut self, sink: Sink) -> Result<Subscription>;
+    /// The template store's guard, when this `Aero` carries one (`native::Guarded`).
+    fn guard(&mut self) -> Option<&mut crate::native::Guard> {
+        None
+    }
 }
 
 /// Spawns `aerospace` from PATH (the LaunchAgent sets PATH; see install.rs).
@@ -314,8 +344,18 @@ impl Aero for CliAero {
     fn window_details(&mut self) -> Result<Vec<WinInfo>> {
         self.json(&["list-windows", "--all", "--json", "--format", DETAIL_FORMAT])
     }
+    fn templates(&mut self) -> crate::native::Probe {
+        match aerospace(&["list-workspace-templates", "--json"]) {
+            Ok(out) => crate::native::classify(out.status.success(), &out.stdout, &String::from_utf8_lossy(&out.stderr)),
+            Err(e) => crate::native::Probe::Unknown(format!("{e:#}")),
+        }
+    }
     fn run(&mut self, cmd: &Cmd) -> Result<(), String> {
-        let out = aerospace(&cmd.args()).map_err(|e| format!("{e:#}"))?;
+        let stdin = match cmd {
+            Cmd::PushTemplate { payload, .. } => Some(serde_json::to_vec(payload).map_err(|e| e.to_string())?),
+            _ => None,
+        };
+        let out = aerospace_stdin(&cmd.args(), stdin).map_err(|e| format!("{e:#}"))?;
         if out.status.success() {
             return Ok(());
         }
@@ -371,11 +411,11 @@ mod tests {
     #[test]
     fn bounded_output_kills_a_child_past_its_deadline() {
         let t = Instant::now();
-        let e = bounded_output(Command::new("sleep").arg("10"), Duration::from_millis(200)).unwrap_err();
+        let e = bounded_output(Command::new("sleep").arg("10"), Duration::from_millis(200), None).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::TimedOut);
         assert!(t.elapsed() < Duration::from_secs(2), "returned at the deadline, not when the child ended");
         // A child that closes its pipes but keeps running is still bounded.
-        let e = bounded_output(Command::new("sh").args(["-c", "exec >&- 2>&-; sleep 10"]), Duration::from_millis(200)).unwrap_err();
+        let e = bounded_output(Command::new("sh").args(["-c", "exec >&- 2>&-; sleep 10"]), Duration::from_millis(200), None).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::TimedOut);
         assert!(t.elapsed() < Duration::from_secs(4));
     }
@@ -384,10 +424,19 @@ mod tests {
     fn bounded_output_returns_what_a_prompt_child_printed() {
         // 1 MiB on stdout: more than a pipe buffer, so an undrained pipe would stall the child.
         let script = "head -c 1048576 /dev/zero; echo oops >&2; exit 3";
-        let out = bounded_output(Command::new("sh").args(["-c", script]), Duration::from_secs(5)).unwrap();
+        let out = bounded_output(Command::new("sh").args(["-c", script]), Duration::from_secs(5), None).unwrap();
         assert_eq!(out.stdout.len(), 1 << 20);
         assert_eq!(out.stderr, b"oops\n");
         assert_eq!(out.status.code(), Some(3));
+    }
+
+    #[test]
+    fn bounded_output_pipes_stdin_to_the_child() {
+        let out = bounded_output(&mut Command::new("cat"), Duration::from_secs(5), Some(b"{\"version\":1}".to_vec())).unwrap();
+        assert_eq!(out.stdout, b"{\"version\":1}");
+        // A child that never reads its stdin still answers.
+        let out = bounded_output(Command::new("sh").args(["-c", "echo refused >&2; exit 1"]), Duration::from_secs(5), Some(vec![b'x'; 1 << 20])).unwrap();
+        assert_eq!((out.status.code(), out.stderr.as_slice()), (Some(1), b"refused\n".as_slice()));
     }
 
     #[test]
@@ -408,6 +457,10 @@ mod tests {
             "aerospace move --window-id 44 --boundaries workspace --boundaries-action stop right"
         );
         assert_eq!(Cmd::JoinWith { id: 49, dir: Dir::Up }.to_string(), "aerospace join-with --window-id 49 up");
+        // I.nat.push, I.nat.apply: the payload goes to stdin; the line names its generation.
+        let payload = crate::native::Payload { version: 1, server_instance: "S".into(), generation: 4, monitor: crate::native::Monitor::Any, root: None };
+        assert_eq!(Cmd::PushTemplate { ws: "C".into(), payload }.to_string(), "aerospace set-workspace-template --workspace C --stdin (generation 4)");
+        assert_eq!(Cmd::ApplyTemplate { ws: "C".into() }.to_string(), "aerospace set-workspace-template --workspace C --apply");
     }
 
     #[test]
