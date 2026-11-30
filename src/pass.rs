@@ -409,7 +409,15 @@ pub fn sync(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, executed: 
         // V60: the instance or a generation moved under us; read again and retry once.
         if let Probe::Present(fresh) = aero.templates() {
             synced.support = Native::Present { instance: fresh.server_instance.clone() };
-            let retry = native::plan_sync(wanted, &fresh).into_iter().filter(|p| synced.refused.contains_key(&p.ws)).collect();
+            let retry: Vec<native::Push> = native::plan_sync(wanted, &fresh).into_iter().filter(|p| synced.refused.contains_key(&p.ws)).collect();
+            // Refused, yet AeroSpace now holds what is wanted there (another writer got there first).
+            for s in fresh.workspaces.iter().filter(|s| !retry.iter().any(|p| p.ws == s.workspace)) {
+                if synced.refused.remove(&s.workspace).is_some()
+                    && let Some(g) = synced.owned.get_mut(&s.workspace)
+                {
+                    *g = s.generation;
+                }
+            }
             push(aero, retry, &mut synced, executed);
         }
     }
@@ -1376,13 +1384,26 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
     #[test]
     fn v60_a_push_refused_once_rereads_and_retries_with_the_fresh_instance() {
         let mut f = native_fake(2);
-        f.restart_on_push = Some("S2".into());
+        f.replace_on_push = Some(crate::testutil::FakeNative { instance: "S2".into(), store: Default::default() });
         let mut disk = Disk::default();
         ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
         let pushes: Vec<&Cmd> = f.log.iter().filter(|c| matches!(c, Cmd::PushTemplate { .. })).collect();
         assert!(matches!(pushes[..], [Cmd::PushTemplate { payload: a, .. }, Cmd::PushTemplate { payload: b, .. }] if a.server_instance == "S1" && b.server_instance == "S2"), "{pushes:?}");
         assert_eq!(f.guard.synced.support, Native::Present { instance: "S2".into() });
         assert!(f.guard.owned().contains("C") && tree_cmds_on_c(&f.log).is_empty(), "{:?}", f.log);
+    }
+
+    #[test]
+    fn v60_a_push_refused_because_aerospace_already_holds_the_template_owns_it() {
+        let mut f = native_fake(2);
+        let t = resolve(&tpl_cfg(""), &desk3(), None).templates[0].template.clone();
+        let theirs = crate::testutil::FakeTemplate { generation: 5, template: Some(native::export(&t).unwrap()), membership: None };
+        f.replace_on_push = Some(crate::testutil::FakeNative { instance: "S1".into(), store: BTreeMap::from([("C".to_string(), theirs)]) });
+        let mut disk = Disk::default();
+        ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
+        assert_eq!(f.log.iter().filter(|c| matches!(c, Cmd::PushTemplate { .. })).count(), 1, "stale, and nothing left to retry: {:?}", f.log);
+        assert_eq!((f.guard.synced.owned.get("C"), f.guard.synced.refused.get("C")), (Some(&5), None), "owned at the generation AeroSpace holds");
+        assert!(tree_cmds_on_c(&f.log).is_empty() && applies(&f.log) == 1, "one writer: {:?}", f.log);
     }
 
     #[test]
@@ -1402,17 +1423,19 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         let mut f = native_fake(2);
         let mut disk = Disk::default();
         ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
+        let mut all = std::mem::take(&mut f.log);
         for round in 0..2 {
             // Docked: C sits on the landscape panel, where its `when` fails and the layout fallback
             // turns its root to `h`.
             f.run(&Cmd::Move { ws: "C".into(), monitor: 3, target: "3".into() }).unwrap();
-            f.log.clear();
+            all.append(&mut f.log);
             ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
             assert!(!disk.records.contains_key("C"), "round {round}: stale record dropped (V41)");
             assert_eq!(applies(&f.log), 0, "round {round}: {:?}", f.log);
             assert!(f.guard.owned().contains("C"), "AeroSpace still holds it; its monitor condition is unmet");
             assert!(f.log.contains(&Cmd::Layout { ws: "C".into(), axis: Axis::H }) && f.guard.tripped == 0, "V63: owned but not applying passes the tripwire: {:?}", f.log);
             // Undocked: back on the built-in. AeroSpace does not re-project a return by itself.
+            all.append(&mut f.log.clone());
             f.run(&Cmd::Move { ws: "C".into(), monitor: 2, target: "2".into() }).unwrap();
             f.log.clear();
             ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
@@ -1420,7 +1443,11 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
             assert!(tree_cmds_on_c(&f.log).is_empty(), "round {round}: {:?}", f.log);
             assert_eq!(f.tree("C"), built(), "round {round}");
             assert!(disk.records.contains_key("C"));
+            all.append(&mut f.log);
         }
+        let banned: Vec<&Cmd> = all.iter().filter(|c| matches!(c, Cmd::MoveWindow { .. } | Cmd::JoinWith { .. }) || **c == Cmd::Flatten { ws: "C".into() }).collect();
+        assert!(banned.is_empty(), "no flatten, move or join on C at any point while it is owned: {banned:?}");
+        assert_eq!(applies(&all), 3, "the first pass, then one per return");
     }
 
     #[test]
