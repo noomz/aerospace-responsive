@@ -2916,10 +2916,12 @@ mod tests {
         let (mut w, _d) = native_built();
         w.aero.add_window("C", 49, "msgr", "Messenger", false);
         w.handle(Msg::Window(WindowEvent::WindowDetected {}));
+        assert!(w.pending.as_ref().is_some_and(|p| !p.full), "a verify is armed");
         w.handle(moved(49, "C", None, "msgr"));
         w.queue_drained();
+        let queries = w.aero.queries;
         w.tick(later());
-        w.tick(later());
+        assert!(w.aero.queries > queries && w.pending.is_none(), "the verify read and armed no re-pass");
         assert!(w.aero.log.is_empty(), "{:?}", w.aero.log);
         assert_eq!(w.aero.tree("C"), c_built(&[49]));
     }
