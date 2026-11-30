@@ -578,7 +578,8 @@ other AeroSpace build nothing changes.
 - V61 Owned writers. For an owned workspace whose template applies (V42): (a) the queue drain (V40 b) refreshes the
   record from the read it already makes and sends no command; (b) a pass whose record is pending (V41) sends one
   `--apply` instead of the rebuild recipe (V43), and saves the record after it succeeds. This covers the return to a
-  matching monitor, which AeroSpace does not re-project by itself; (c) drift (V56, V57) is not judged; (d) `arrange`
+  matching monitor, which AeroSpace does not re-project by itself; (c) drift (V56, V57) is not judged, and the sync that owns it ends a legacy V56 stuck mark, so its warning goes
+  (amended 2026-11-30, review); (d) `arrange`
   sends `--apply`; (e) a verify-only pass counts an owned, applying workspace with no record as a mismatch
   (`workspace C template not applied`), so the one re-pass sends `--apply`; only when it has a tiled window, since
   otherwise the re-pass sends nothing and saves no record (amended 2026-11-30, review). V52 and close pruning stay as they are.

@@ -2903,6 +2903,19 @@ mod tests {
     }
 
     #[test]
+    fn v61_ownership_ends_a_legacy_stuck_mark_so_status_stops_warning() {
+        let (mut w, _d) = native_built();
+        w.persisted.template_records.get_mut("C").unwrap().stuck = true; // a legacy rebuild that drifted
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(w.aero.guard.owned().contains("C"));
+        let st = ask(&mut w, Request::Status);
+        assert!(!st.text.contains("tree still differs after rebuild"), "{}", st.text);
+        assert_eq!(st.exit, 0, "{}", st.text);
+        assert!(!w.persisted.template_records["C"].stuck, "V61 c: drift is AeroSpace's business now");
+    }
+
+    #[test]
     fn v61_arrange_and_a_verify_with_no_record_send_one_apply() {
         let (mut w, _d) = native_built();
         let r = arrange(&mut w, Some("C"), false);

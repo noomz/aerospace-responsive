@@ -511,7 +511,10 @@ pub fn run_pass(
 
     // 3c. TEMPLATE REBUILD (V40 a, d, V41, V42): after converge, so the tiled set is final.
     if let Some(m) = mem.as_mut() {
-        if settle_records(r, &s_layout, pinned, &changed_tiling, m.templates) {
+        let settled = settle_records(r, &s_layout, pinned, &changed_tiling, m.templates);
+        // V61 c: drift is not judged where AeroSpace owns the tree, so a legacy stuck mark ends.
+        let unstuck = owned.iter().fold(false, |acc, ws| m.templates.get_mut(ws).is_some_and(|rec| std::mem::take(&mut rec.stuck)) | acc);
+        if settled || unstuck {
             (m.save)(m.templates);
         }
         if !r.applying(&s_layout, pinned).is_empty() {
