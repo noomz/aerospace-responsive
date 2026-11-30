@@ -1441,7 +1441,8 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         }
         let t = d.template.clone();
         let details = self.aero.window_details().map_err(fmt_err)?;
-        let owned = self.aero.guard.owns(&t);
+        // `holds`: a preview must not evict the cached entry; `rebuild` evicts when it runs (V60).
+        let owned = self.aero.guard.holds(&t);
         let planned = pass::Rebuild::of(&t, &details, &self.persisted.template_records, owned).cmds;
         // No tiled window: nothing to build, and the record stays (V41: an empty workspace keeps it).
         let cmds = if dry_run || planned.is_empty() || self.observe {
@@ -3009,6 +3010,24 @@ mod tests {
         assert!(!w.aero.log.contains(&Cmd::ApplyTemplate { ws: "C".into() }), "the stale h template: {:?}", w.aero.log);
         assert_eq!((w.aero.guard.tripped, w.aero.guard.owned().contains("C")), (0, false), "not owned until the sync: the legacy recipe runs");
         assert_eq!(root_axis(&w.aero.tree("C")), Some(Axis::V), "the template as configured now");
+    }
+
+    /// Codex review: a preview only prints. It keeps the cached ownership, so once the config is
+    /// back to what AeroSpace holds, an arrival is AeroSpace's again.
+    #[test]
+    fn v60_arrange_dry_run_keeps_ownership_so_a_restored_config_sends_nothing_on_arrival() {
+        let (mut w, d) = native_reloaded_to_v();
+        let r = arrange(&mut w, Some("C"), true);
+        assert_eq!(r.exit, 0, "{}", r.text);
+        assert!(w.aero.guard.owned().contains("C"), "a preview evicts nothing");
+        std::fs::write(d.path().join("cfg.toml"), format!("{EXAMPLE}{}", tpl_any())).unwrap();
+        assert_eq!(ask(&mut w, Request::Reload).exit, 0);
+        w.aero.add_window("C", 49, "msgr", "Messenger", false);
+        w.handle(moved(49, "C", None, "msgr"));
+        w.queue_drained();
+        assert!(w.aero.log.is_empty(), "no legacy flatten or join: {:?}", w.aero.log);
+        assert_eq!(w.aero.guard.tripped, 0);
+        assert_eq!(w.aero.tree("C"), c_built(&[49]));
     }
 
     #[test]
