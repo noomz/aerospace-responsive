@@ -576,7 +576,9 @@ other AeroSpace build nothing changes.
   Kept in memory only. Amended 2026-11-30 (review): the owned entry carries the template AeroSpace holds. The arrival
   drain and `arrange` compare it with the template's export now. A different one (a reload or a profile lock before
   the next sync) drops the entry, so that workspace takes the legacy path, and the tripwire lets it, until the
-  sync. Explain says `not owned: not synced yet` then. A rejected push re-reads the probe once and retries with the fresh instance and generation; a
+  sync. Explain says `not owned: not synced yet` then. A rejected push re-reads the probe once and retries with the fresh instance and generation. That retry plans
+  ownership and every push again from the fresh listing, not only the refused ones: a new server instance holds
+  nothing the old one did (amended 2026-11-30, review); a
   second rejection leaves the workspace not owned (legacy path) and warns `template C: AeroSpace refused it: <stderr>`.
 - V61 Owned writers. For an owned workspace whose template applies (V42): (a) the queue drain (V40 b) refreshes the
   record from the read it already makes and sends no command; (b) a pass whose record is pending (V41) sends one

@@ -248,6 +248,19 @@ pub fn plan_sync(wanted: &BTreeMap<String, Exported>, stored: &Listing) -> Vec<P
     out
 }
 
+/// V60: the wanted templates `stored` already holds as they are, with their generation.
+pub fn held(wanted: &BTreeMap<String, Exported>, stored: &Listing) -> BTreeMap<String, Owned> {
+    wanted
+        .iter()
+        .filter_map(|(ws, e)| {
+            let s = stored.workspaces.iter().find(|s| &s.workspace == ws)?;
+            (s.monitor == Some(e.monitor) && s.root.as_ref() == Some(&e.root)).then(|| {
+                (ws.clone(), Owned { generation: s.generation, template: e.clone() })
+            })
+        })
+        .collect()
+}
+
 /// What AeroSpace answered to the probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Probe {

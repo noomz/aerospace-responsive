@@ -369,8 +369,9 @@ pub fn run_apply(aero: &mut dyn Aero, b: Rebuild, records: &mut TemplateRecords,
     matches!(done, Ok(true)) && !b.cmds.is_empty()
 }
 
-/// V59, V60: one probe, the pushes `plan_sync` asks for, then for the refused ones one fresh
-/// probe and one retry. A workspace is owned when AeroSpace holds what the daemon wants there.
+/// V59, V60: one probe and the pushes `plan_sync` asks for. After a refusal, one fresh probe:
+/// ownership and the pushes are planned again from it (a new server instance holds nothing the
+/// old one did), and sent once. Owned = held as wanted by the last listing read, or pushed since.
 pub fn sync(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, executed: &mut Vec<Executed>) -> Synced {
     let listing = match aero.templates() {
         Probe::Present(l) => l,
@@ -380,49 +381,34 @@ pub fn sync(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, executed: 
             return Synced::default();
         }
     };
-    let mut synced = Synced { support: Native::Present { instance: listing.server_instance.clone() }, ..Synced::default() };
-    for ws in wanted.keys() {
-        let held = listing.workspaces.iter().find(|s| &s.workspace == ws).map(|s| s.generation);
-        synced.owned.insert(ws.clone(), native::Owned { generation: held.unwrap_or_default(), template: wanted[ws].clone() });
-    }
-    fn push(aero: &mut dyn Aero, pushes: Vec<native::Push>, synced: &mut Synced, executed: &mut Vec<Executed>) {
-        for p in pushes {
+    fn round(aero: &mut dyn Aero, wanted: &BTreeMap<String, Exported>, listing: &native::Listing, executed: &mut Vec<Executed>) -> Synced {
+        let mut synced = Synced { support: Native::Present { instance: listing.server_instance.clone() }, owned: native::held(wanted, listing), ..Synced::default() };
+        for p in native::plan_sync(wanted, listing) {
             let (ws, generation) = (p.ws.clone(), p.payload.generation);
             let cmd = Cmd::from(p);
             let (result, ms) = timed(aero, &cmd);
             executed.push(Executed { cmd: cmd.to_string(), error: result.clone().err(), ms });
-            match result {
-                Ok(()) => {
-                    synced.refused.remove(&ws);
-                    if let Some(o) = synced.owned.get_mut(&ws) {
-                        o.generation = generation;
-                    }
+            match (result, wanted.get(&ws)) {
+                (Ok(()), Some(e)) => {
+                    synced.owned.insert(ws, native::Owned { generation, template: e.clone() });
                 }
-                Err(e) => {
+                (Ok(()), None) => {}
+                (Err(e), _) => {
                     synced.refused.insert(ws, e);
                 }
             }
         }
+        synced
     }
-    push(aero, native::plan_sync(wanted, &listing), &mut synced, executed);
-    if !synced.refused.is_empty() {
-        // V60: the instance or a generation moved under us; read again and retry once.
-        if let Probe::Present(fresh) = aero.templates() {
-            synced.support = Native::Present { instance: fresh.server_instance.clone() };
-            let retry: Vec<native::Push> = native::plan_sync(wanted, &fresh).into_iter().filter(|p| synced.refused.contains_key(&p.ws)).collect();
-            // Refused, yet AeroSpace now holds what is wanted there (another writer got there first).
-            for s in fresh.workspaces.iter().filter(|s| !retry.iter().any(|p| p.ws == s.workspace)) {
-                if synced.refused.remove(&s.workspace).is_some()
-                    && let Some(o) = synced.owned.get_mut(&s.workspace)
-                {
-                    o.generation = s.generation;
-                }
-            }
-            push(aero, retry, &mut synced, executed);
-        }
+    let synced = round(aero, wanted, &listing, executed);
+    if synced.refused.is_empty() {
+        return synced;
     }
-    synced.owned.retain(|ws, _| !synced.refused.contains_key(ws));
-    synced
+    // V60: the instance or a generation moved under us; read again and retry once.
+    match aero.templates() {
+        Probe::Present(fresh) => round(aero, wanted, &fresh, executed),
+        _ => synced,
+    }
 }
 
 /// `mem` = persisted memory (`None` = no converge and no template rebuild at all); `live` = the
@@ -1394,6 +1380,30 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         assert!(matches!(pushes[..], [Cmd::PushTemplate { payload: a, .. }, Cmd::PushTemplate { payload: b, .. }] if a.server_instance == "S1" && b.server_instance == "S2"), "{pushes:?}");
         assert_eq!(f.guard.synced.support, Native::Present { instance: "S2".into() });
         assert!(f.guard.owned().contains("C") && tree_cmds_on_c(&f.log).is_empty(), "{:?}", f.log);
+    }
+
+    const D_TPL: &str = "[[workspace-template]]\nworkspaces = [\"D\"]\nroot = \"h\"\ntree = [{ app = \"x\" }]\n";
+
+    /// `C` already synced on S1; AeroSpace restarts as S2 right before the push for `D` lands.
+    fn c_held_then_restart(cfg: &crate::config::Config) -> native::Guarded<FakeAero> {
+        let mut f = native_fake(2);
+        let c = resolve(cfg, &desk3(), None).templates.iter().find(|d| d.template.workspace == "C").unwrap().template.clone();
+        let held = crate::testutil::FakeTemplate { generation: 0, template: Some(native::export(&c).unwrap()), membership: None };
+        f.native.as_mut().unwrap().store.insert("C".into(), held);
+        f.replace_on_push = Some(crate::testutil::FakeNative { instance: "S2".into(), store: Default::default() });
+        f
+    }
+
+    #[test]
+    fn v60_a_retry_on_a_new_server_instance_recomputes_ownership_from_the_fresh_listing() {
+        let cfg = tpl_cfg(D_TPL);
+        let mut f = c_held_then_restart(&cfg);
+        let mut disk = Disk::default();
+        ok_pass(&mut f, &cfg, &mut disk, &[]);
+        let held: BTreeSet<String> = f.native.as_ref().unwrap().store.iter().filter(|(_, e)| e.template.is_some()).map(|(ws, _)| ws.clone()).collect();
+        assert_eq!(f.native.as_ref().unwrap().instance, "S2");
+        assert_eq!(f.guard.owned(), held, "owned = what the new server holds: {:?}", f.log);
+        assert_eq!(held, BTreeSet::from(["C".to_string(), "D".to_string()]), "S2 got both: {:?}", f.log);
     }
 
     #[test]
