@@ -290,8 +290,9 @@ What moves to AeroSpace, for each workspace whose template it holds (an **owned 
   command, and nothing flickers.
 - The first pass, `arrange`, and a return to a monitor where `when` matches (undocking `C` back
   to the built-in) send one `set-workspace-template --apply` instead of a rebuild.
-- The daemon never sends flatten, layout, move or join there. If a bug ever tried, the tripwire
-  skips the command and counts it in `status`.
+- While `when` matches, the daemon never sends flatten, layout, move or join there. If a bug ever
+  tried, the tripwire skips the command and counts it in `status`. Where `when` fails, AeroSpace's
+  template is inactive and the `[[layout]]` rule owns the workspace as before.
 
 What differs from the daemon's rebuild:
 

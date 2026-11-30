@@ -44,5 +44,5 @@ A **workspace template** held by AeroSpace itself (fork branch `trial/native-tem
 _Avoid_: server template, AeroSpace template
 
 **Owned workspace**:
-A workspace whose **native template** is the one the daemon wants, on the running AeroSpace server. AeroSpace is its only tree writer; the daemon sends it no **rebuild**.
+A workspace whose **native template** is the one the daemon wants, on the running AeroSpace server. While its template applies, AeroSpace is its only tree writer and the daemon sends it no **rebuild**.
 _Avoid_: managed workspace, native workspace
