@@ -253,7 +253,7 @@ active profile's `[[profile.workspace-template]]`. Load errors: empty `workspace
 Each command takes about 36 ms: a 3-window tree builds in ~0.3 s, a 6-window tree in ~1.2 s. A
 focused workspace redraws once per command.
 
-`status` gets one line (`workspace template: live; C applied`, or `inert`), which ends with
+`status` gets one line (`workspace template: live; C applied; native absent`, or `inert`), which shows
 `; C pending: tree drifted (IGCL: v_tiles wanted, h_tiles live)` while a built tree is regrouped. `explain` shows each
 template, whether it applies on the monitor its workspace is on, and the window in every slot:
 
@@ -261,6 +261,7 @@ template, whether it applies on the monitor its workspace is on, and the window 
 workspace-template:
   C    root h   when builtin   [top-level #1]   on Built-in Retina Display: applies
        record: up to date
+       native: absent
        tree:
          1 jp.naver.line.mac                 44 LINE
          2 v
@@ -274,6 +275,45 @@ windows changed`, `pending: tree drifted (IGCL: v_tiles wanted, h_tiles live)` n
 regrouped window, or `not applied: pinned | when does not match <monitor>`. `reconcile --dry-run`
 lists pending rebuilds with the same reasons, and their commands; `arrange --dry-run` prints one workspace's commands; and
 `daemon --observe` logs them without running them.
+
+#### Native templates (fork AeroSpace)
+
+An AeroSpace build that holds workspace templates itself (`list-workspace-templates` and
+`set-workspace-template`, fork branch `trial/native-templates`) builds the tree before it draws an
+arriving window. The daemon pushes each template there and stops writing that workspace's tree. On
+any other build nothing changes: the first pass finds the command missing, `status` says
+`native absent`, and the daemon rebuilds as above.
+
+What moves to AeroSpace, for each workspace whose template it holds (an **owned workspace**):
+
+- An arriving window lands in its slot in the first layout that includes it. The daemon sends no
+  command, and nothing flickers.
+- The first pass, `arrange`, and a return to a monitor where `when` matches (undocking `C` back
+  to the built-in) send one `set-workspace-template --apply` instead of a rebuild.
+- The daemon never sends flatten, layout, move or join there. If a bug ever tried, the tripwire
+  skips the command and counts it in `status`.
+
+What differs from the daemon's rebuild:
+
+- Drift repair is off. AeroSpace keeps a hand rearrangement of the same windows until the next
+  arrival, departure, template change or `arrange`. `pin` still opts out entirely.
+- Rest windows keep their current order instead of lowest id first.
+- AeroSpace matches slots by app only and knows three monitor conditions. A template with a `title`
+  slot, or a `when` other than none, `{ builtin = true }` or `{ portrait = true }`, stays on the
+  daemon's rebuild, and `explain` says why.
+
+Each full pass compares the templates the daemon wants with what AeroSpace holds and pushes only the
+difference, so a removed or pinned template is cleared there too. `pin` clears it at once and
+`unpin` pushes it again. AeroSpace keeps templates in memory only; after it restarts, the next pass
+pushes them again. A push AeroSpace refuses twice warns (`template C: AeroSpace refused it: …`)
+and leaves that workspace on the rebuild. A refused `--apply`, say for a window still invisible
+right after unlock, is logged and tried again at the next trigger.
+
+`status` ends the template line with `; native C` (the owned workspaces), `; native absent` or
+`; native unknown`, plus `; tripwire N` once the tripwire fired. `explain` adds a `native:` line per
+template: `owned (generation 3)`, `not exported: title slot`, `not exported: when external`,
+`not owned: <why>`, `absent` or `unknown`. `reconcile --dry-run` lists the pushes and shows an
+owned rebuild as one `--apply`. `daemon --observe` pushes and applies nothing.
 
 ## Rollback
 
