@@ -389,6 +389,8 @@ pub struct FakeAero {
     pub replace_on_push: Option<FakeNative>,
     /// Every push fails with this stderr, as a fork that keeps refusing would.
     pub refuse_templates: Option<String>,
+    /// `list-*` queries answered. On the fork each one runs a layout session.
+    pub queries: usize,
     /// Names of the built-in and portrait monitors, for a template's monitor condition.
     builtin: BTreeSet<String>,
     portrait: BTreeSet<String>,
@@ -435,6 +437,7 @@ impl FakeAero {
             fail_templates: false,
             replace_on_push: None,
             refuse_templates: None,
+            queries: 0,
             builtin: ds.iter().filter(|d| d.builtin()).map(|d| d.aero_name.clone()).collect(),
             portrait: ds.iter().filter(|d| d.portrait()).map(|d| d.aero_name.clone()).collect(),
         }
@@ -693,10 +696,12 @@ impl FakeAero {
 
 impl Aero for FakeAero {
     fn monitors(&mut self) -> anyhow::Result<Vec<AeroMonitor>> {
+        self.queries += 1;
         Ok(self.monitors.clone())
     }
 
     fn windows(&mut self) -> anyhow::Result<Snapshot> {
+        self.queries += 1;
         self.project_templates();
         if self.fail_windows {
             anyhow::bail!("list-windows: connection refused");
@@ -713,10 +718,12 @@ impl Aero for FakeAero {
     }
 
     fn workspaces(&mut self) -> anyhow::Result<Vec<WorkspaceRow>> {
+        self.queries += 1;
         Ok(self.clone_rows())
     }
 
     fn window_details(&mut self) -> anyhow::Result<Vec<WinInfo>> {
+        self.queries += 1;
         self.project_templates();
         if self.fail_windows {
             anyhow::bail!("list-windows: connection refused");
@@ -734,6 +741,7 @@ impl Aero for FakeAero {
     }
 
     fn templates(&mut self) -> Probe {
+        self.queries += 1;
         if self.fail_templates {
             return Probe::Unknown("aerospace list-workspace-templates --json: no answer within 5s; killed it".into());
         }

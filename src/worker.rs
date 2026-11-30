@@ -965,48 +965,35 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
 
     /// V40 (b), V45, V47: every queued window event is judged; now each workspace an arrival
     /// landed on rebuilds once, if its template applies and an arrived window is still tiled
-    /// there. One read of the monitors' windows, one of window details. Never debounced.
+    /// there. V61 a: an arrival on an owned, applying workspace is AeroSpace's and costs no read.
+    /// Never debounced.
     pub fn queue_drained(&mut self) {
         let arrivals = std::mem::take(&mut self.arrivals);
         // Before the first gated pass, that pass decides (V40 a).
         let (false, Some(ds), true) = (arrivals.is_empty(), self.last_ds.clone(), self.aero_up) else { return };
         let r = rules::resolve(&self.config, &ds, self.persisted.lock.as_deref());
-        if !r.templates.iter().any(|d| arrivals.contains_key(&d.template.workspace)) {
-            return; // no read for a workspace without a template
+        let guard = &self.aero.guard;
+        let legacy: Vec<template::Template> = r
+            .templates
+            .iter()
+            .map(|d| &d.template)
+            .filter(|t| arrivals.contains_key(&t.workspace) && !(guard.holds(t) && guard.owns_applying(&t.workspace)))
+            .cloned()
+            .collect();
+        if legacy.is_empty() {
+            return; // no read: no template here, or AeroSpace placed every arrival
         }
         let (s, details) = match (self.aero.windows(), self.aero.window_details()) {
             (Ok(s), Ok(d)) => (s, d),
             (Err(e), _) | (_, Err(e)) => return crate::log!("workspace template: window read failed; the next pass decides: {e:#}"),
         };
         let applying = r.applying(&s, &self.persisted.pinned_names());
-        let due = r.templates.iter().map(|d| &d.template).filter(|t| {
-            applying.contains(&t.workspace)
-                && arrivals.get(&t.workspace).is_some_and(|ids| details.iter().any(|w| ids.contains(&w.id) && w.workspace == t.workspace && w.tiled()))
-        });
-        let due: Vec<template::Template> = due.cloned().collect();
-        // An armed full pass sends `--apply` itself (V61 b): the arrival may have landed while the
-        // template did not apply, so AeroSpace never projected it.
-        let full_armed = self.pending.as_ref().is_some_and(|p| p.full);
-        for t in &due {
-            if self.aero.guard.owns(t) {
-                if !full_armed {
-                    self.follow_record(t, &details);
-                }
-            } else {
+        for t in &legacy {
+            let due = applying.contains(&t.workspace)
+                && arrivals.get(&t.workspace).is_some_and(|ids| details.iter().any(|w| ids.contains(&w.id) && w.workspace == t.workspace && w.tiled()));
+            if due && !self.aero.guard.owns(t) {
                 let _ = self.rebuild(t, &details, "window arrived");
             }
-        }
-    }
-
-    /// V61 a: AeroSpace placed the arrival on an owned workspace already. The record follows the
-    /// read the drain made; no command.
-    fn follow_record(&mut self, t: &template::Template, details: &[WinInfo]) {
-        let wins: Vec<WinInfo> = details.iter().filter(|w| w.workspace == t.workspace).cloned().collect();
-        let want = template::wanted(t, &wins);
-        if self.persisted.template_records.get(&t.workspace) != Some(&want) {
-            self.persisted.template_records.insert(t.workspace.clone(), want);
-            crate::log!("workspace template: {} placed by AeroSpace; record follows", t.workspace);
-            self.save_state();
         }
     }
 
@@ -2904,35 +2891,42 @@ mod tests {
     #[test]
     fn v61_the_third_arrival_on_an_owned_c_sends_no_command_and_trips_nothing() {
         let (mut w, d) = native_built();
+        let before = w.persisted.template_records["C"].clone();
         w.aero.add_window("C", 49, "msgr", "Messenger", false);
         w.handle(moved(49, "C", None, "msgr"));
+        let queries = w.aero.queries;
         w.queue_drained();
+        assert_eq!(w.aero.queries, queries, "V61 a: the drain makes no read");
         assert!(w.aero.log.is_empty(), "AeroSpace placed it: {:?}", w.aero.log);
         assert_eq!(w.aero.guard.tripped, 0);
         assert_eq!(w.aero.tree("C"), c_built(&[49]), "in the template shape");
-        let rec = &Persisted::load(&d.path().join("state.json")).template_records["C"];
-        assert_eq!(rec.slots["2.2"], [49], "V61 a: the record follows the read");
+        assert_eq!(Persisted::load(&d.path().join("state.json")).template_records["C"], before, "V61 a: no record refresh");
         assert!(w.pending.is_none());
         let st = ask(&mut w, Request::Status);
         assert!(st.text.contains("workspace template: live; C applied; native C\n"), "{}", st.text);
         assert_eq!((st.json["workspace_template"]["native"]["instance"].as_str(), st.json["workspace_template"]["tripwire"].as_u64()), (Some("S1"), Some(0)));
     }
 
+    /// The real third arrival: its window-detected verify reads, finds the stale record no
+    /// mismatch (V61 e counts only a missing one), and sends nothing.
     #[test]
-    fn v61_an_arrival_with_its_window_detected_verify_armed_still_refreshes_the_record() {
-        let (mut w, d) = native_built();
+    fn v61_the_third_arrival_with_its_window_detected_verify_sends_no_command() {
+        let (mut w, _d) = native_built();
         w.aero.add_window("C", 49, "msgr", "Messenger", false);
         w.handle(Msg::Window(WindowEvent::WindowDetected {}));
         w.handle(moved(49, "C", None, "msgr"));
         w.queue_drained();
+        w.tick(later());
+        w.tick(later());
         assert!(w.aero.log.is_empty(), "{:?}", w.aero.log);
-        assert_eq!(Persisted::load(&d.path().join("state.json")).template_records["C"].slots["2.2"], [49], "a verify is no pass that applies");
+        assert_eq!(w.aero.tree("C"), c_built(&[49]));
     }
 
-    /// An arrival lands while the template does not apply; the workspace returns before the
-    /// drain. AeroSpace saw the window unprojected, so the armed pass must still `--apply`.
+    /// Codex review: an arrival lands while the template does not apply; the workspace returns
+    /// before the drain, with no full pass armed. AeroSpace saw the window unprojected, so the
+    /// next full pass must still `--apply`.
     #[test]
-    fn v61_an_arrival_off_monitor_then_a_return_before_the_drain_still_gets_its_apply() {
+    fn v61_an_arrival_off_monitor_then_a_return_before_the_drain_gets_its_apply_at_the_next_full_pass() {
         let mut f = FakeAero::new(&desk3(), &[("X", 2, true, 0, Axis::H)], "X").with_native("S1");
         f.add_window("X", 44, "line", "LINE", false);
         f.add_window("X", 10, "igcl", "IGCL", false);
@@ -2940,21 +2934,22 @@ mod tests {
         w.handle(Msg::Trigger(Trigger::Display));
         w.tick(later());
         assert!(w.aero.guard.owned().contains("X") && w.persisted.template_records.contains_key("X"), "{:?}", w.aero.log);
-        // Docked: X on the landscape panel, where `when = builtin` fails; the pass drops the record.
+        // Docked: X on the landscape panel, where `when = builtin` fails. No pass runs there.
         w.aero.run(&Cmd::Move { ws: "X".into(), monitor: 3, target: "3".into() }).unwrap();
-        w.handle(Msg::Trigger(Trigger::Display));
-        w.tick(later());
-        assert!(!w.persisted.template_records.contains_key("X"));
         w.aero.add_window("X", 49, "msgr", "Messenger", false);
         w.handle(moved(49, "X", None, "msgr"));
-        // Undocked again before the queue drains: the return arms a full pass.
         w.aero.run(&Cmd::Move { ws: "X".into(), monitor: 2, target: "2".into() }).unwrap();
-        w.handle(Msg::Trigger(Trigger::Display));
-        w.queue_drained();
+        assert!(w.pending.is_none());
         w.aero.log.clear();
+        let queries = w.aero.queries;
+        w.queue_drained();
+        assert_eq!((w.aero.queries, w.aero.log.len()), (queries, 0), "{:?}", w.aero.log);
+        let built = Tree::Split(Axis::H, vec![Tree::Win(44), Tree::Split(Axis::V, vec![Tree::Win(10), Tree::Win(49)])]);
+        assert_ne!(w.aero.tree("X"), built, "AeroSpace never projected the arrival");
+        w.handle(Msg::Trigger(Trigger::Display));
         w.tick(later());
         assert_eq!(w.aero.log.iter().filter(|c| matches!(c, Cmd::ApplyTemplate { ws } if ws == "X")).count(), 1, "{:?}", w.aero.log);
-        assert_eq!(w.aero.tree("X"), Tree::Split(Axis::H, vec![Tree::Win(44), Tree::Split(Axis::V, vec![Tree::Win(10), Tree::Win(49)])]));
+        assert_eq!(w.aero.tree("X"), built);
     }
 
     #[test]
@@ -3030,7 +3025,9 @@ mod tests {
         let (mut w, d) = native_built();
         w.aero.add_window("C", 49, "msgr", "Messenger", false);
         w.handle(moved(49, "C", None, "msgr"));
-        w.queue_drained(); // AeroSpace placed it; the record follows
+        w.queue_drained(); // AeroSpace placed it
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later()); // its `--apply` saves the record (V61 b)
         // Hand-rearranged: IGCL out of its v-stack, Messenger alone in it (B10).
         w.aero.set_tree("C", &Tree::Split(Axis::H, vec![Tree::Win(44), Tree::Win(10), Tree::Split(Axis::V, vec![Tree::Win(49)])]), 10);
         let cand = d.path().join("cand.toml");

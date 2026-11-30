@@ -590,10 +590,11 @@ other AeroSpace build nothing changes.
   nothing the old one did (amended 2026-11-30, review). A retry probe that does not answer leaves support `Unknown`
   and nothing owned, not the ownership the first listing gave (amended 2026-11-30, review); a
   second rejection leaves the workspace not owned (legacy path) and warns `template C: AeroSpace refused it: <stderr>`.
-- V61 Owned writers. For an owned workspace whose template applies (V42): (a) the queue drain (V40 b) refreshes the
-  record from the read it already makes and sends no command, except while a full pass is armed: then the drain
-  leaves the record, so that pass sends its `--apply` (an arrival that landed while `when` was false, on a workspace
-  that returned before the drain, was never projected; amended 2026-11-30, review); (b) a pass whose record is pending (V41) sends one
+- V61 Owned writers. For an owned workspace whose template applies (V42): (a) an arrival the queue drain (V40 b)
+  finds there, judged from what the guard already knows, gets no read, no record refresh and no command. Its record
+  goes stale, so the next full pass sends its one idempotent `--apply` (b). That also projects an arrival that
+  landed while `when` was false. A hand rearrangement made after an arrival is redone at that pass, per the B10
+  ruling; pin is the opt-out (amended 2026-11-30, review); (b) a pass whose record is pending (V41) sends one
   `--apply` instead of the rebuild recipe (V43), and saves the record after it succeeds. This covers the return to a
   matching monitor, which AeroSpace does not re-project by itself; (c) drift (V56, V57) is not judged, and the sync that owns it ends a legacy V56 stuck mark, so its warning goes
   (amended 2026-11-30, review); (d) `arrange`
