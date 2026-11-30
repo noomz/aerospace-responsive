@@ -593,7 +593,7 @@ T47 is the blocking step; T48-T52 build on it; T52 is in the fork repo. T54 need
 
 id|status|task|cites
 -|-|-|-
-T47|.|fixture: `tests/fixtures/template-projection.json` (cases ported from `ProjectTemplateTest.swift` that fit C22 and tiles) + sha256 pin; Rust test parses `template` to a `Template`, checks `export` round-trip, runs assignment + canonical shape, compares `expected`|V64,I.nat.fixture
+T47|x|fixture: `tests/fixtures/template-projection.json` (cases ported from `ProjectTemplateTest.swift` that fit C22 and tiles) + sha256 pin; Rust test parses `template` to a `Template`, checks `export` round-trip, runs assignment + canonical shape, compares `expected`|V64,I.nat.fixture
 T48|.|aero: `Cmd::PushTemplate` (stdin, bounded), `Cmd::ApplyTemplate`, `Aero::templates()` probe read + classification (exact stderr); `FakeAero` models AeroSpace's store: instance, generation rules, null clear, rejections with stderr, listing|V58,I.nat.probe,I.nat.push,I.nat.apply
 T49|.|core: `native::export` (C29 reasons) + pure `plan_sync` + tests (equal → none, changed → stored + 1, removed / pinned → null, not exported → null if stored, new instance)|V59,C29
 T50|.|pass: sync step, owned set, owned `--apply` in place of the recipe, drift skip, verify-only no-record mismatch, `--apply` failure non-fatal; tests incl. dock → undock → dock = one `--apply` per return, 0 tree commands|V59,V60,V61,V62,V44

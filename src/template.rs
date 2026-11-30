@@ -541,7 +541,7 @@ fn axis_word(a: Axis) -> &'static str {
 }
 
 /// `{ builtin = true, portrait = false }` → `builtin !portrait`; other values as `key value`.
-fn pred_words(p: &Pred) -> String {
+pub(crate) fn pred_words(p: &Pred) -> String {
     let Ok(serde_json::Value::Object(m)) = serde_json::to_value(p) else { return String::new() };
     let words: Vec<String> = m
         .iter()
