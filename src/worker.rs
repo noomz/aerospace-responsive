@@ -979,9 +979,14 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
                 && arrivals.get(&t.workspace).is_some_and(|ids| details.iter().any(|w| ids.contains(&w.id) && w.workspace == t.workspace && w.tiled()))
         });
         let due: Vec<template::Template> = due.cloned().collect();
+        // An armed full pass sends `--apply` itself (V61 b): the arrival may have landed while the
+        // template did not apply, so AeroSpace never projected it.
+        let full_armed = self.pending.as_ref().is_some_and(|p| p.full);
         for t in &due {
             if self.aero.guard.owns(t) {
-                self.follow_record(t, &details);
+                if !full_armed {
+                    self.follow_record(t, &details);
+                }
             } else {
                 let _ = self.rebuild(t, &details, "window arrived");
             }
@@ -2904,6 +2909,45 @@ mod tests {
         let st = ask(&mut w, Request::Status);
         assert!(st.text.contains("workspace template: live; C applied; native C\n"), "{}", st.text);
         assert_eq!((st.json["workspace_template"]["native"]["instance"].as_str(), st.json["workspace_template"]["tripwire"].as_u64()), (Some("S1"), Some(0)));
+    }
+
+    #[test]
+    fn v61_an_arrival_with_its_window_detected_verify_armed_still_refreshes_the_record() {
+        let (mut w, d) = native_built();
+        w.aero.add_window("C", 49, "msgr", "Messenger", false);
+        w.handle(Msg::Window(WindowEvent::WindowDetected {}));
+        w.handle(moved(49, "C", None, "msgr"));
+        w.queue_drained();
+        assert!(w.aero.log.is_empty(), "{:?}", w.aero.log);
+        assert_eq!(Persisted::load(&d.path().join("state.json")).template_records["C"].slots["2.2"], [49], "a verify is no pass that applies");
+    }
+
+    /// An arrival lands while the template does not apply; the workspace returns before the
+    /// drain. AeroSpace saw the window unprojected, so the armed pass must still `--apply`.
+    #[test]
+    fn v61_an_arrival_off_monitor_then_a_return_before_the_drain_still_gets_its_apply() {
+        let mut f = FakeAero::new(&desk3(), &[("X", 2, true, 0, Axis::H)], "X").with_native("S1");
+        f.add_window("X", 44, "line", "LINE", false);
+        f.add_window("X", 10, "igcl", "IGCL", false);
+        let (mut w, _d) = live(f, &TPL.replace("[\"C\"]", "[\"X\"]"));
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(w.aero.guard.owned().contains("X") && w.persisted.template_records.contains_key("X"), "{:?}", w.aero.log);
+        // Docked: X on the landscape panel, where `when = builtin` fails; the pass drops the record.
+        w.aero.run(&Cmd::Move { ws: "X".into(), monitor: 3, target: "3".into() }).unwrap();
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(!w.persisted.template_records.contains_key("X"));
+        w.aero.add_window("X", 49, "msgr", "Messenger", false);
+        w.handle(moved(49, "X", None, "msgr"));
+        // Undocked again before the queue drains: the return arms a full pass.
+        w.aero.run(&Cmd::Move { ws: "X".into(), monitor: 2, target: "2".into() }).unwrap();
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.queue_drained();
+        w.aero.log.clear();
+        w.tick(later());
+        assert_eq!(w.aero.log.iter().filter(|c| matches!(c, Cmd::ApplyTemplate { ws } if ws == "X")).count(), 1, "{:?}", w.aero.log);
+        assert_eq!(w.aero.tree("X"), Tree::Split(Axis::H, vec![Tree::Win(44), Tree::Split(Axis::V, vec![Tree::Win(10), Tree::Win(49)])]));
     }
 
     #[test]
