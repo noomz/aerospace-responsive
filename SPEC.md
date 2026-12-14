@@ -98,7 +98,7 @@ arriving tiled gets else-action (float). Motivating case: kitty only tiled app o
 - V6 User-tiled rule-floated window: noticed lazily; at leave already tiled → entry dropped. Tiled then re-floated by
   user before leave → still rule-floated (accepted).
 - V7 Converge only on: first run (no record), rule edit/profile switch changing effective rule, rule removal.
-  Never on plain daemon/AeroSpace restart. Converge = every window on workspace treated as arrival; more candidates than
+  Never on plain daemon restart; an AeroSpace restart drops every record (V67). Converge = every window on workspace treated as arrival; more candidates than
   limit → lowest window id keeps slot. Edit → rule-floated now admitted re-tile; tiled now disallowed float (incl.
   hand-tiled). Removal → rule-floated re-tile, record dropped.
 - V8 Rule record (fingerprint of last converged effective rule per workspace) persisted in `state.json`; updated only
@@ -147,6 +147,11 @@ arriving tiled gets else-action (float). Motivating case: kitty only tiled app o
   sees whether the answer landed (a landed retile leaves a tiled window: the leave drops the record, no command). Census
   windows outside the batch count only when known there (V22). No subscription → no answers (C3). A moved id already known where the
   census puts it was judged by its event first: skipped (stale request). Census `""` app = NULL-APP-BUNDLE-ID. See B7.
+- V67 AeroSpace server run (amends V7, as V51 does for templates). AeroSpace keeps no float state: a new server run
+  re-tiles every rule float, and its first diff seeds silently (V17). On `AeroSocket(true)` after down (incl. a
+  replaced socket, V55) the daemon drops every rule record + all rule-floated memory and saves; the next full pass
+  converges each ruled workspace as first run (lowest id keeps slot, every other tiled window floats, incl.
+  hand-tiled). Daemon restart alone and subscribe-only reconnect keep both (V7, V14). See B12.
 
 ## §T tasks
 
@@ -172,6 +177,7 @@ T17|x|acceptance gate before live deploy: `cargo test`, fork `./test.sh`, T15 pa
 T18|x|daemon: removal converge runs while inert / after child kill; worker test (remove last rule → rule-floated re-tile, record dropped)|V20,V7,V14
 T19|x|fork: freeze diff until first heavy session after unlock; pure freeze-state fn + unit tests|V21,V17
 T20|x|daemon: known-placement map (resync + events), arrival/leave judged vs known windows; burst worker test; e2e waits for daemon before slot check|V22,V3
+T55|x|worker: `AeroSocket(true)` edge drops tiling records + memory; tests: restart re-floats T's non-kitty, kitty keeps slot; subscribe reconnect converges nothing|V67,V7
 
 ## §B bugs
 
@@ -181,6 +187,7 @@ B1|2026-09-30|last rule removed → child killed (V14) → pass inert (C3) → r
 B2|2026-09-30|V17 unfroze at unlock; windows GC'd behind lock return only in first heavy session after; light-session diff between = closed+arrival burst|V21
 B3|2026-09-30|burst: 2 windows of limited entry land before first event handled; V3 count-now sees unjudged later one → first arrival floats itself, later keeps slot (T9 misfiled as test bug)|V22
 B7|2026-11-11|window-moved broadcast, then layout draws the arrival tiled (siblings shrink), then daemon `layout floating`|V37
+B12|2026-12-14|AeroSpace restart (2026-12-12 12:59Z): server came back with every window tiled, wezterm on T in accordion beside kitty; fork seeds silently (V17), resync judges no arrivals (V14), record equal → no converge (V7). User decision: re-converge on restart; a state-keeping AeroSpace restart is the lasting fix (follow-up)|V67
 
 # SPEC: top gap
 

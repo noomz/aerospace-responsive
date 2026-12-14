@@ -317,6 +317,16 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
             crate::log!("workspace template: AeroSpace restarted; every record dropped");
             self.save_state();
         }
+        // V67: AeroSpace keeps no float state, so a new server run re-tiles every rule float and
+        // its first diff seeds silently (V17). Dropping the rule records makes the next pass
+        // converge each ruled workspace as a first run; the floats memory is void with them.
+        let tiling = &mut self.persisted.exclusive_tiling;
+        if came_back && !(tiling.records.is_empty() && tiling.rule_floated.is_empty()) {
+            tiling.records.clear();
+            tiling.rule_floated.clear();
+            crate::log!("exclusive tiling: AeroSpace restarted; every ruled workspace converges at the next pass");
+            self.save_state();
+        }
         if up {
             crate::log!("AeroSpace socket present; backstop pass in {}s", BACKSTOP_DELAY.as_secs());
             self.backstop = Some(Instant::now() + BACKSTOP_DELAY);
@@ -2032,6 +2042,44 @@ mod tests {
         w2.handle(Msg::Trigger(Trigger::Startup));
         w2.tick(later());
         assert!(!w2.aero.log.iter().any(|c| matches!(c, Cmd::Float { .. } | Cmd::Tile { .. })), "equal record: your tile survives");
+    }
+
+    #[test]
+    fn an_aerospace_restart_reconverges_so_the_floats_it_retiled_float_again() {
+        let mut fake = docked();
+        fake.add_window("T", 400, KITTY, "", false);
+        let (mut w, d) = live(fake, RULE);
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(w.aero.log.contains(&Cmd::Float { id: 105 }), "first run floats T's non-kitty window");
+        // AeroSpace keeps no float state: after a restart every window is back tiled, and its
+        // first diff seeds silently (V17), so no event judges them.
+        w.handle(Msg::AeroSocket(false));
+        w.aero.set_floating(105, false);
+        w.aero.log.clear();
+        w.handle(Msg::AeroSocket(true));
+        assert!(Persisted::load(&d.path().join("state.json")).exclusive_tiling.records.is_empty(), "V67: the record goes with the server run");
+        w.tick(later()); // the backstop pass
+        assert!(w.aero.log.contains(&Cmd::Float { id: 105 }), "V67: the restart re-converges T: {:?}", w.aero.log);
+        assert!(!w.aero.log.contains(&Cmd::Float { id: 400 }), "the kitty keeps its slot");
+        assert!(floated(&w, "T").contains(&105));
+        assert!(Persisted::load(&d.path().join("state.json")).exclusive_tiling.records.contains_key("T"));
+    }
+
+    #[test]
+    fn a_subscribe_reconnect_without_a_restart_converges_nothing() {
+        let mut fake = docked();
+        fake.add_window("T", 400, KITTY, "", false);
+        let (mut w, _d) = live(fake, RULE);
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        w.aero.run(&Cmd::Tile { id: 105 }).unwrap(); // you tile it back by hand
+        w.aero.log.clear();
+        exit(&mut w, 1);
+        w.tick(later()); // retry: the child comes back, resync runs
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(!w.aero.log.iter().any(|c| matches!(c, Cmd::Float { .. } | Cmd::Tile { .. })), "V7: your tile survives: {:?}", w.aero.log);
     }
 
     #[test]
