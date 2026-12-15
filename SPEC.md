@@ -638,3 +638,176 @@ T51|x|worker: drain refreshes owned records with no command; `arrange` → `--ap
 T52|.|fork: Swift test runs the same fixture through `project` + `canonical`, sha pin; commit on `trial/native-templates`|V64
 T53|x|docs: README native-template section (needs the fork build; what moves to AeroSpace; drift off when owned; title / `when` limits); `CONTEXT.md` terms|C28,C29
 T54|.|acceptance: fork build in VM mac_jr: third arrival on `C` = 1 layout pass, 0 daemon commands, tripwire 0; AeroSpace restart re-pushes; pin clears, unpin re-pushes + `--apply`; desk on 4e598fa4: `status` says `native absent`, dry-run unchanged, `cargo test` + clippy green|T47-T53
+
+# SPEC: restart persistence and placement memory
+
+Drafted 2026-12-14 for `noomz/aerospace-responsive#19` (Layer 1: same-session AeroSpace restart persistence) and `noomz/AeroSpace#10` (Layer 2: cross-reboot and app-relaunch placement memory). Reviewed by codex (`gpt-6.3-astra`) 2026-12-14 (R1–R29 incorporated below). Ids continue the specs above (last used C31, V67, T55, B12).
+Two repos: fork = `~/Projects/Opensources/AeroSpace` target branch `local-use` (Swift; decoupled from experimental `bench/signpost-instrumentation` / `d64b45a3`). daemon = this repo (Rust). Live AeroSpace config = `~/.config/aerospace/aerospace.toml`.
+Deferred open rows: `T52` (targets fork branch `trial/native-templates`), `T54` (mac_jr VM gate) (R27), and Layer 2 rows `T66–T70, T74` (deferred to `noomz/AeroSpace#10` after `T65` missed the ≥80% gate, B15) stay outside this `Order` line.
+
+## §G goal
+
+Keep every window's workspace, monitor, float state, geometry, and tiling tree intact across an AeroSpace restart (Layer 1, exact same-session identity with daemon provenance), and recall per-app window workspaces and float states across reboots and app relaunches (Layer 2, opt-in batch frame + registration-order memory).
+
+## §C constraints
+
+- C32 Repo split & branch base (R26). Fork (`local-use`, independent of `bench/signpost-instrumentation`) owns Layer 1 (`SessionSnapshot`, non-destructive quit, startup readiness barrier, `session` provenance on template probe) and Layer 2 (`PlacementMemory`, `remember-window-placements`). Daemon owns `RestartGate`, provenance validation, and unmatched startup arrival judging (amending V51, V66, V67). Live `~/.config/aerospace/aerospace.toml` drops legacy `aerospace-top-gap.sh`.
+- C33 Layered precedence (R22, R24, R25). Layer 1 wins on same-session restart and skips `on-window-detected` + Layer 2 for matched windows (reserving their Layer 2 slots). For unmatched windows, `on-window-detected` runs first with explicit callback intent tracked (incl. no-op moves/layout commands); explicit `on-window-detected` workspace moves win over Layer 2, and Layer 2 wins over focused workspace. Layer 2 does not attempt to transfer `aerospace-responsive` rule-float ownership across relaunches (a recalled float arriving on `T` is treated by V1 as floating; retile-on-leave applies only to daemon-floated tiled arrivals, R25).
+- C34 Non-destructive quit (R7, R8, R9). `TerminationCoordinator` distinguishes `.cleanMenuQuit`, `.willTerminate`, `.signal`, and `.crash`. Never resizes or re-centers visible, `PrivateSpace`-restored, sticky, or macOS-native-state windows. Only windows genuinely parked in a corner (`isParkedInCorner && layoutReason == .standard`) get a position-only (`size: nil`) restore onto their own monitor (`monitorVisibleRect.topLeftCorner` preserved), under a bounded total shutdown budget (500 ms). Crash path (`dieT`) skips synchronous AX waits to prevent AX-thread deadlock.
+- C35 Storage boundaries. Layer 1 snapshot lives in `darwinUserTempDir()` (`<aeroSpaceAppId>.session-state.json`) stamped with `bootAndLoginSessionId()` (exact `PrivateSpaceJournal` boundary; invalid across reboot/logout). Layer 2 memory lives in `~/Library/Application Support/AeroSpace/window-placements.json` (survives reboot). Both write atomically via serialized writer.
+- C36 Reuse fork primitives (R26). Layer 1 reuses `FrozenContainer` / `bindFrozenContainer` (orientations, layouts, weights, MRU). `setFrame` gets a small standalone `isFrameSatisfied` check directly on `local-use` ahead of `disableAnimations` so satisfied frames perform zero AX writes (neither frame nor `AXEnhancedUserInterface`), with no dependency on the AeroSpork perf branch. No second tree restorer.
+- C37 Lock, recovery, and timeout safety (R11, R12, R13). Neither Layer 1 checkpointing nor Layer 2 settled-recording mutates persisted state while `screenIsLocked` (incl. cold start checked via `CGSessionCopyCurrentDictionary()["CGSSessionScreenIsLocked"]`), any workspace has `isWaitingForWindowsToReturn`, `startupPhase != .ready`, `PrivateSpace` recovery has stranded windows, `windowsWithPendingRules` is non-empty, or any app timed out in `refresh()`.
+- C38 Layer 2 bounds (`noomz/AeroSpace#10`, R21, R23). Stores `{workspace, isFloating, frame}` per `appBundleId`; ⊥ window titles; caps at 32 windows/app and 128 apps (LRU by `updatedAt`). Out of scope for Layer 2: restoring tile split nesting, weights, or accordion across reboot/relaunch.
+- C39 Backwards compatibility (R4, R17, R18). Daemon keeps V51 + V67 fallback unchanged for stock AeroSpace (`Probe::Absent`), older fork builds lacking `"session"`, reboots, missing/invalid snapshots, mismatched `source-instance`, or `window-ids-stable == false` (either source or current latched `experimentalNativeTabs == true`).
+- C40 Verification commands. Fork: `./build-debug.sh -Xswiftc -warnings-as-errors && ./swift-test.sh` (targeted `swift test --filter <Suite>` per task). Daemon: `cargo test && cargo clippy --all-targets`.
+
+## §I interfaces
+
+- I.rst.snapshot — `darwinUserTempDir()/<aeroSpaceAppId>.session-state.json` (R10, R14, R15, R17, R6):
+  ```json
+  {
+    "version": 1,
+    "session": "<kern.bootsessionuuid>/<CGSSessionUniqueSessionUUID>",
+    "serverInstance": "<uuid>",
+    "checkpointGeneration": 42,
+    "sourceExperimentalNativeTabs": false,
+    "savedAt": 1797240000.0,
+    "focusedWorkspace": "T",
+    "focusedWindow": { "nativeWindowId": 272991, "pid": 1234, "appBundleId": "space.noomz.kitty" },
+    "monitors": [{
+      "displayId": 1,
+      "topLeftCorner": { "x": 0, "y": 0 },
+      "name": "MateView",
+      "isMain": true,
+      "isBuiltIn": false,
+      "visibleWorkspace": "T",
+      "workspaces": [{
+        "name": "T",
+        "rootTilingNode": {
+          "type": "container",
+          "orientation": "h",
+          "layout": "tiles",
+          "weight": 1,
+          "childIndicesInMruOrder": [0],
+          "children": [{
+            "type": "window",
+            "window": {
+              "key": { "nativeWindowId": 272991, "pid": 1234, "appBundleId": "space.noomz.kitty" },
+              "weight": 1,
+              "lastFloatingSize": { "width": 1200, "height": 800 },
+              "lastUnhiddenFrame": null,
+              "sourceMonitorRect": null,
+              "isSticky": false,
+              "isFullscreen": false,
+              "noOuterGapsInFullscreen": false,
+              "layoutReason": "standard"
+            }
+          }]
+        },
+        "floatingWindows": [/* same SavedWindow shape */],
+        "macosUnconventionalWindows": [/* SavedWindow with layoutReason: "macos_tiling"|"macos_floating" */],
+        "mostRecentWindow": { "nativeWindowId": 272991, "pid": 1234, "appBundleId": "space.noomz.kitty" },
+        "templateAdoption": { "monitor": "built-in", "root": { "...": "..." }, "memberKeys": [/* SavedWindowKey */] }
+      }]
+    }],
+    "minimizedWindows": [/* { "workspace": "4", "window": SavedWindow } */]
+  }
+  ```
+- I.rst.probe — `aerospace list-workspace-templates --json` adds top-level `"session"` object (immutable once `startupPhase == .ready`, R1, R3, R4, R17):
+  ```json
+  "session": {
+    "restored": true,
+    "source-instance": "<uuid or null>",
+    "checkpoint-generation": 42,
+    "window-ids-stable": true,
+    "restored-window-ids": [272991, 267945],
+    "unmatched-window-ids": [275001]
+  }
+  ```
+  Daemon `native::Listing` parses `#[serde(default)] pub session: Option<SessionInfo>`. `state.json` persists `#[serde(default)] pub server_provenance: Option<ServerProvenance>` (`server_instance`, `checkpoint_generation`, R4).
+- I.mem.cfg — `aerospace.toml` top-level boolean `remember-window-placements = false` (default `false`), parsed in `Sources/AppBundle/config/parseConfig.swift`, documented in `docs/guide.adoc`.
+- I.mem.store — `~/Library/Application Support/AeroSpace/window-placements.json` (injectable URL in tests):
+  ```json
+  {
+    "version": 1,
+    "apps": {
+      "com.google.Chrome": {
+        "updatedAt": 1797240000.0,
+        "windows": [
+          { "workspace": "4", "isFloating": false, "frame": { "x": 10, "y": 42, "width": 1400, "height": 900 } }
+        ]
+      }
+    }
+  }
+  ```
+- I.mem.proto — `script/prototype-placement-recall.py` in fork (R29): captures labeled ground-truth multi-window + single-window layouts across daily apps, runs relaunch trials in `aero-probe` VM (or local scratch apps), reports exact numerator/denominator recall rate for batch 8 px frame + registration-order matching (blocking pass bar ≥ 80%; recorded in `.scratch/placement-recall/RESULT.md`, ⊥ editing `SPEC.md` during `/build`, R28).
+
+## §V invariants
+
+- V68 Non-destructive bounded quit (R7, R9, C34). `MacWindow` tracks explicit `isParkedInCorner: Bool` separately from `prevUnhiddenProportionalPositionInsideWorkspaceRect`. On termination: `PrivateSpace.current?.restoreWindowsAndDestroy()` runs first; visible, PrivateSpace-restored, sticky, and non-`.standard` (`macosFullscreen`/`macosMinimized`/`macosHiddenApp`) windows get zero AX frame writes; only `isParkedInCorner && layoutReason == .standard` windows get a position-only (`size: nil`) restore onto their own monitor (`monitorVisibleRect.topLeftCorner` preserved). Every termination AX call completes via `defer` on all paths (incl. missing windows/dead AX threads) within a 500 ms total shutdown budget. Crash (`dieT`) skips synchronous AX waits and keeps the private-space journal intact if restore cannot finish.
+- V69 Termination coordinator & serialized checkpoints (R8, R12, R13). `@MainActor TerminationCoordinator` handles `.cleanMenuQuit`, `.willTerminate` (`NSApplication.willTerminateNotification`), `.signal` (`SIGTERM` retained `DispatchSource` with `SIG_IGN` disposition + `exit(0)`; drop bogus `SIGKILL` intercept), and `.crash` (`dieT`). Entry flag is set synchronously before cleanup so overlapping MenuBar + `willTerminate` or repeated `SIGTERM` never double-run. Clean/signal quit flushes `SessionSnapshot` synchronously, cancelling/superseding any queued async write. Crash skips snapshot save so broken state never overwrites the last good checkpoint. `SnapshotCheckpointer` runs at committed session boundaries (end of heavy/light session) with monotonic `checkpointGeneration`, serialized writes, 1 s trailing debounce, and 5 s max-wait ceiling. ⊥ writes when any C37 gate holds.
+- V70 Exact same-session identity & strict validation (R14, R17). Layer 1 matches live `MacWindow` to `SavedWindow` iff `nativeWindowId`, `pid`, and `appBundleId` all match. Before suppressing callbacks or mutating any tree, `SessionSnapshot.validate()` checks: `version == 1`, `session == bootAndLoginSessionId()`, container depth ≤ 64, finite weights > 0, unique `SavedWindowKey`s, unique workspace names, valid MRU index permutations, valid focus refs. Invalid/stale snapshot is deleted and startup falls back cleanly to normal registration with callbacks. `window-ids-stable` = `!sourceExperimentalNativeTabs && !experimentalNativeTabs` (both latched at startup, immutable for server lifetime).
+- V71 Process-wide startup readiness barrier & single-use restore (R1, R2, R10, R11, R15). `@MainActor StartupPhase` transitions `loading → restoring → ready` once per process (independent of task-local `isStartup`). Startup order: (1) check initial lock state (`CGSSessionScreenIsLocked`), (2) `PrivateSpace.recoverFromJournal()` returning `{restoredIds, strandedIds}` (preserving stranded journal entries before `getOrCreate()` can ever overwrite them), (3) load & validate `SessionSnapshot` into index, (4) initialize observers + run non-cancellable startup registration (blocking `GlobalObserver` refreshes and premature `layoutWorkspaces()` while `startupPhase != .ready`; matched windows skip `runOnWindowDetected` and Layer 2), (5) synchronously resolve all matched keys to live `OpaqueWindowId`s and restore via `bindFrozenContainer` (restoring `lastFloatingSize`, `lastUnhiddenFrame` remapped/clamped if window sat parked after SIGKILL, `isSticky`, `isFullscreen` with MRU so tiled fullscreen survives layout, `noOuterGapsInFullscreen`, `layoutReason` for native states, and `minimizedWindows` workspace affinity), resetting stale `closedWindowsCache`, (6) `normalizeLayoutReason()`, `checkWindowEvents(endOfHeavySession: true)` (silent seed, V17), (7) first `layoutWorkspaces()` (skipping `smartLayoutAtStartup()` when restored), (8) latch immutable `SessionInfo` and set `startupPhase = .ready`, (9) `startUnixSocketServer()` (so no daemon probe can observe pre-restore state or trigger premature draw, R1), (10) `afterStartupCommand`.
+- V72 Deterministic 1-to-1 monitor matching & orphans (R16). Saved monitors map to live `globalUnsortedMonitorInfos` globally 1-to-1: (1) `isBuiltIn == true` matches live `isBuiltIn == true` first (prohibiting `(0,0)` swap from stealing built-in identity), (2) exact `displayId` or `topLeftCorner` among non-contradicting pairs, (3) unique `name` among remaining, (4) fallback `mainMonitorInfo`. When multiple saved monitors fall back to main, visible-workspace winner is deterministic: saved focused monitor, else saved main monitor, else lowest index. `Workspace.forceAssignWorkspaces()` runs before final visibility, focus, and sticky binding. Closed windows are skipped; unmatched new live windows keep their `on-window-detected` / default placement alongside restored trees and are reported in `session.unmatched-window-ids`.
+- V73 Native template adoption across restart (R6). `SessionSnapshot` saves each templated workspace's `{monitor, root, memberKeys}` (`templateAdoption`). On the first `set-workspace-template` push after a restored startup whose `(monitor, root)` equals the saved adoption, AeroSpace adopts `membership = resolved(memberKeys)` before projection so manual rearrangements of the same windows survive restart + daemon sync. Any changed template, changed membership, or explicit `arrange`/`--apply` projects normally.
+- V74 Daemon `RestartGate` & provenance validation (amends V51, V66, V67; R3, R4, R5, R18, R19, R20). Worker owns `server_gen: u64` and `RestartGate` (`Idle` | `Pending { gen, buffered_events, retries, retry_at }`).
+  - On `AeroSocket(true)` (`came_back`) OR on initial daemon startup when persisted `server_provenance` exists: advance `server_gen`, kill/retire prior `sub`, clear transient `known`/`arrivals`/`restore`, tag every `Msg::Window` with `child_gen` (discarding stale-gen events), and enter `RestartGate::Pending` (except initial startup only probes once; if `server-instance == last_server_instance`, daemon-only restart keeps all records per V7/V14).
+  - While `Pending`: `pre-layout` returns empty immediately (zero synchronous probe, preserves V37); current-gen `window-moved`/`window-closed` buffer in order; `queue_drained()`, `resync()` leaves, and legacy template/tiling writes (amending V66) wait; `reconcile --dry-run` peeks without consuming `Pending`; `observe` resolves in memory only without modifying disk `state.json` (V15, V49, V65).
+  - Resolution probes `aero.templates()` (bounded retries `[1s, 2s, 5s]` on `Probe::Unknown`, then later triggers retry; also re-entered if `pass::sync` retries onto a different `server-instance`):
+    - `Probe::Present(l)` with `l.server_instance == saved.server_instance` → daemon-only restart: clear gate, keep all records, run V14 resync + replay buffered events.
+    - `Probe::Present(l)` with `l.session == Some(s)` where `s.restored && s.window_ids_stable && s.source_instance == saved.server_instance` → clear gate, persist new `server_provenance`, keep `exclusive_tiling.records` & `template_records`, prune `rule_floated` to `id ∈ s.restored_window_ids`, seed `known` from `s.restored_window_ids`, judge `s.unmatched_window_ids` once in ascending ID order as arrivals against restored incumbents (preserving hand-tiles among restored windows, R3), run V14 resync, then replay buffered events without double-counting `known`.
+    - `Probe::Present(l)` otherwise (missing `session`, `!restored`, `!window_ids_stable`, or provenance mismatch) OR `Probe::Absent` → clear gate, persist new `server_provenance` (if present), drop `template_records`, `exclusive_tiling.records`, `exclusive_tiling.rule_floated`, save (unless `--observe`), run V51 + V67 fallback.
+- V75 Single `outer.top` writer on startup (R29). `~/.config/aerospace/aerospace.toml` `after-startup-command` does not invoke `aerospace-top-gap.sh`; clean baseline restart produces zero `gaps-writer` warnings and zero redundant `reload-config` calls.
+- V76 Opt-in Layer 2 gate (R28). `remember-window-placements` defaults `false`. When `false`, `PlacementMemory` performs zero disk reads/writes, zero timers, and zero recall mutations; reloading config `true → false` cancels pending settled timers.
+- V77 Layer 2 store invariants (R25, C38). Keyed by non-empty `appBundleId`; stores `{workspace, isFloating, frame}` only (⊥ titles); caps at ≤ 32 windows/app and ≤ 128 apps (LRU by `updatedAt`); excludes popups, sticky windows, macOS-native-state windows, and `closedWindowsCache`-restored windows; atomic serialized write.
+- V78 Layer 2 settled-arrangement state machine (R21). Per-app state machine (`Idle` | `Settling { candidate, since, anchorFrames }` | `Committed`) with injectable monotonic clock (`ContinuousClock`). Replaces persisted entry only after `{windowId, workspace, isFloating, frame within 2 px of anchorFrames}` holds unchanged for ≥ 10 s while C37 gates are clear and app is outside active recall. Never replaces with an empty (0-window) or AX-timed-out census. Shrink guard: when live window count drops below committed count, retain `lastCommitted` in memory until confirmed; if `didTerminateApplicationNotification` fires before shrink commits (or if shrink happened during slow quit), preserve `lastCommitted` so slow multi-window quit never erases remembered state.
+- V79 Layer 2 recall eligibility & process incarnation (R22). Decided before registration: active for `(appBundleId, pid)` iff (a) within 60 s of AeroSpace startup AND `!sessionRestoredAtStartup` (reboot / fresh start), OR (b) `pid` launched after a recorded `didTerminateApplicationNotification` for `appBundleId` with `terminatedPid != pid` and elapsed time in `[0, 30 s]`. Already-running sibling PIDs never consume relaunch slots. Layer 1 restored windows reserve matching Layer 2 slots so unmatched windows of the same app cannot steal them.
+- V80 Batch frame-then-registration-order matching (R23). Captures initial AX frame before callbacks/layout mutate it; orders each app's new-window batch deterministically by ascending `nativeWindowId`. Pass 1 matches all batch windows against unconsumed saved entries within 8 px on all 4 components (`|dx|,|dy|,|dw|,|dh| ≤ 8`), breaking ties by smallest Manhattan distance then lowest saved index. Pass 2 assigns remaining batch windows to remaining unconsumed entries in saved array order. Missing AX frames skip Pass 1 and use Pass 2.
+- V81 Callback intent tracking & focus-preserving recall (R24, R25). Shared helper `applyPlacementMemoryIfEligible` runs inside `withRulesPending(window)` right after `runOnWindowDetected(ifConventional: window)` on both `MacWindow.getOrRegister` and `validateStillPopups` (skipped for Layer 1 matches). `onWindowDetected` records explicit `CallbackIntent { movedWorkspace: Bool, explicitLayout: LayoutIntent? }` including successful no-op `move-node-to-workspace` or `layout` commands. Explicit `movedWorkspace` wins over recalled workspace; explicit `explicitLayout` wins over recalled `isFloating`; otherwise recall moves window to `entry.workspace` and (if `entry.isFloating`) floats with `initialFloatingLayout = .placed` without stealing focus (`focusBeforeRecall` preserved across `updateFocusCache` and next light-session focus sync).
+- V82 Provenance bootstrap (B14, amends V74). While `RestartGate::Idle`, any `Probe::Present(l)` (daemon startup probe when no `server_provenance` saved; every `pass::sync` probe) with no `server_provenance` saved (startup probe only while a rule or template exists: records exist only then) persists `server_provenance = {l.server_instance, l.session.checkpoint_generation}` (unless `--observe`) and touches ⊥ records; a pass-sync `l.server_instance ≠ saved.server_instance` re-enters the gate (V74). ! first AeroSpace restart after daemon install finds provenance → V74 restored path keeps `rule_floated`.
+- V83 Stranded gate re-evaluated, never latched (B16, amends C37, V71). At each committed session boundary and in `flushSync`, a recovered id stays stranded iff its window still exists ∧ ⊥ bound in live tree ∧ ⊥ held by current `PrivateSpace` journal ∧ ⊥ in a user-visible Space; ! once no id stranded → `preservedStrandedEntries` clears, journal drops `strandedEntries`, checkpointing resumes within same server lifetime. Test w/ fake `PrivateSpaceEnvironment` (`swift test --filter PrivateSpaceRecoveryTest`).
+- V84 Restored visibility before registration (B18, amends V71, V72). When a valid `SessionSnapshot` is loaded (step 3), startup applies the `matchSavedMonitors` result to each live monitor's visible workspace before registration (step 4), so an unmatched window's default startup placement (`monitorApproximation.visibleWorkspace` of its frame center) lands on the workspace the snapshot shows on that monitor; explicit `on-window-detected` moves still win. ! window opened on `T`'s monitor while AeroSpace was down → arrives on `T` → daemon judges it (V74). Test: `swift test --filter SessionRestoreTest`.
+- V85 Fallback carries rule floats by app (B19, amends V67, V74, V1). On the V74 fallback branch when the probe's `session.restored == true` (AeroSpace restored floats, ids not trusted), the cleared `rule_floated` becomes `carried_floats: {workspace → {app → count}}`, merged into any carry not yet used. That workspace's first converge after the fallback adopts floating windows (ascending id) whose (workspace, app) still has count left: no command, no allowlist slot, `Floated {id, app}` into `rule_floated`, count decremented; then the workspace's carry is dropped. Tiled windows converge as V67. ⊥ adopt a float with no carried count (user floats stay yours, V1/C5); ⊥ adopt on rule-edit/profile converge or `--dry-run` peek; `--observe` keeps the carry in memory only. `Probe::Absent`, no session, or `!restored` → plain V67. ! T73 cell H ends at `rule_floated` T: 274943 only. Test: `cargo test` (verdict flag, plan adoption, worker fallback with floating 105 + uncarried floating Preview + tiled kitty → 0 commands).
+
+## §T tasks
+
+Order (restart-persistence-and-placement-memory): T56, T57, T58, T59, T60, T61, T62, T63, T64, T65, T71, T72, T76, T77, T78, T73, T79, T75
+
+id|status|task|cites
+-|-|-|-
+T56|x|fork: add standalone `isFrameSatisfied` guard directly on `local-use` ahead of `disableAnimations` in `MacApp.swift:setFrame` (no dependency on `d64b45a3`) so satisfied frames perform zero AX writes + instrumented AX boundary test (`swift test --filter SetFrameGuardTest`)|C32,C36
+T57|x|fork: `SessionSnapshot` tagged `Codable` schema (`SavedWindowKey`, `SavedWindow` incl. `lastUnhiddenFrame`/`layoutReason`/`templateAdoption`, `minimizedWindows`, `sourceExperimentalNativeTabs`), strict `validate()`, atomic temp-dir read/write, and 1-to-1 monitor matching pure fn + unit tests (`swift test --filter SessionSnapshotTest`)|I.rst.snapshot,V70,V72,V73,C35
+T58|x|fork: non-destructive bounded quit (`isParkedInCorner`, position-only corner unhide with `topLeftCorner` offset, bounded 500 ms AX completion via `defer`) + `@MainActor TerminationCoordinator` (`.cleanMenuQuit`, `.willTerminate`, `SIGTERM` `DispatchSource`, `.crash` skips sync AX & snapshot save, remove `SIGKILL` intercept) + tests (`swift test --filter TerminationCoordinatorTest`)|V68,V69,C34
+T59|x|fork: structured `PrivateSpace.recoverFromJournal()` returning `{restoredIds, strandedIds}` and preserving stranded journal entries ahead of `getOrCreate()` + unit tests (`swift test --filter PrivateSpaceRecoveryTest`)|V71,C37
+T60|x|fork: `StartupPhase` readiness barrier (`loading → restoring → ready`), cold-start lock check, `initAppBundle` restore wiring (`bindFrozenContainer`, skip callbacks for matched windows, skip `smartLayoutAtStartup`, reset stale `closedWindowsCache`, socket start after restore) + unit tests incl. focused-window-first & concurrent activation (`swift test --filter SessionRestoreTest`)|V70,V71,V72,C36,C37
+T61|x|fork: `SnapshotCheckpointer` (commit-point trigger, monotonic `checkpointGeneration`, serialized writer, 1 s debounce + 5 s ceiling, synchronous quit flush, full C37 gates) + native `templateAdoption` on first matching `set-workspace-template` push + tests (`swift test --filter SnapshotCheckpointerTest`)|V69,V73,C37
+T62|x|fork: immutable `session` provenance object on `list-workspace-templates --json` (`restored`, `source-instance`, `checkpoint-generation`, `window-ids-stable`, `restored-window-ids`, `unmatched-window-ids`) using startup-latched `experimentalNativeTabs` + tests (`swift test --filter WorkspaceTemplateCommandTest`)|I.rst.probe,V70,V74,C39
+T63|x|daemon: `native::Listing.session` (`serde(default)`), `state.json` `server_provenance`, `RestartGate` state machine (server-gen tagging, event buffering, `pre-layout` empty while pending, bounded `Unknown` retry, observe/dry-run safety, provenance check, unmatched startup arrival judging, V51/V67 fallback) + worker/pass tests (`cargo test`)|I.rst.probe,V74,V82,C39
+T64|x|config: remove legacy `aerospace-top-gap.sh` from `~/.config/aerospace/aerospace.toml` `after-startup-command` and verify clean `outer.top` baseline on restart|V75,C32
+T65|x|fork: Layer 2 prototype (`script/prototype-placement-recall.py`) measuring labeled multi-window + single-window recall rate for batch 8 px frame + order matching (blocking gate ≥ 80%; record in `.scratch/placement-recall/RESULT.md`)|I.mem.proto,V80
+T66|.|fork: `remember-window-placements = false` config option in `Config.swift` + `parseConfig.swift` + `docs/guide.adoc` (+ `./generate.sh` if generated) + config parse & reload tests (`swift test --filter PlacementConfigTest`)|I.mem.cfg,V76
+T67|.|fork: `PlacementMemory` `Codable` store (`~/Library/Application Support/AeroSpace/window-placements.json`, 32-window/128-app LRU, atomic write) + injectable-clock 10 s settled state machine with shrink/empty/timeout/lock guards + tests (`swift test --filter PlacementMemoryStoreTest`)|I.mem.store,V77,V78,C35,C37,C38
+T68|.|fork: Layer 2 recorder wiring (`refresh` / session hooks, `didTerminateApplicationNotification` per-PID tracking, config reload `true → false` timer cancellation) + tests (`swift test --filter PlacementRecorderTest`)|V76,V78,V79,C37
+T69|.|fork: Layer 2 batch frame-then-order matcher (`PlacementRecallEngine`, 8 px pass 1 + Manhattan tie-break + order pass 2, Layer 1 slot reservation, 60 s startup / 30 s relaunch PID gates) + tests (`swift test --filter PlacementRecallTest`)|V79,V80,C33
+T70|.|fork: `CallbackIntent` tracking in `onWindowDetected` + shared `applyPlacementMemoryIfEligible` hook inside `withRulesPending` (both `MacWindow.getOrRegister` and `validateStillPopups`) with focus preservation + tests (`swift test --filter PlacementIntentTest`)|V81,C33
+T71|x|fork: full debug test suite (`./build-debug.sh -Xswiftc -warnings-as-errors && ./swift-test.sh`) + release build & install (`aerospace-release-install`)|C40,T56-T62
+T72|x|daemon: full test & clippy gate (`cargo test && cargo clippy --all-targets`) + install updated daemon binary|C40,T63
+T73|x|acceptance: Layer 1 live matrix against installed revisions (rerun both full suites; MenuBar quit, `osascript quit`, `SIGTERM`, `SIGKILL` after checkpoint, lock/unlock, partial restore + window opened while down on `T`, changed monitor topology, stock/older fork fallback, `experimental-native-tabs` toggle; verify zero fullscreen blowup, `Chrome 267858` & unruled `T` apps & `C`/`S` manual splits survive, `rule_floated` intact, 0 `gaps-writer` warnings) (simulated `dieT` moved to T79, user ruling 2026-12-15)|V68-V75,V83,V84,V85,C40,T56-T64,T71,T72,T76,T77,T78,B16,B17,B18,B19
+T74|.|acceptance: Layer 2 live check in `aero-probe` VM (multi-window + single-window apps across 3 workspaces, quit+relaunch within 30 s, slow quit > 10 s shrink guard, foreground relaunch targeting hidden workspace without focus jump, reboot with 60 s startup recall)|V76-V81,T65-T71
+T76|x|fork: V83 stranded-gate re-evaluation (`PrivateSpace` + `SnapshotCheckpointGates`) + failing-first test (`swift test --filter PrivateSpaceRecoveryTest`) + full fork suite + release install (`aerospace-release-install`) w/ stale snapshot moved aside before restart|V83,C37,C40,B16
+T77|x|fork: V84 apply snapshot monitor→visible-workspace match before startup registration + failing-first test (unmatched window on a monitor whose fresh visible ws ≠ saved one lands on the saved one; `on-window-detected` move still wins) (`swift test --filter SessionRestoreTest`) + full fork suite + release install|V84,V71,V72,C40,B18
+T78|x|daemon: V85 carry rule floats by (workspace, app) across a restored-session fallback (`Verdict::Fallback.restored`, `TilingMemory.carried_floats`, adoption in `plan_converge` first-run only) + failing-first tests + `cargo test && cargo clippy --all-targets` + install (fresh inode + `codesign -s -`)|V85,V74,V67,V1,C5,C40,B19
+T79|x|acceptance: simulated `dieT` crash live check (user ruling 2026-12-15: unit tests not enough): debug or trigger build that calls `dieT` on the desk or the mac_jr VM; verify the crash skips the snapshot save and synchronous AX waits, the next start restores the last good checkpoint, and the private-space journal stays intact|V68,V69,V71,C34
+T75|x|docs & cleanup: record acceptance evidence in `.scratch/restart-persistence/RESULT.md`, close/comment on `noomz/aerospace-responsive#19` and `noomz/AeroSpace#10`, verify clean git status in both repos|C32,T73,B15
+
+## §B bugs
+
+id|date|cause|fix
+-|-|-|-
+B13|2026-12-14|AeroSpace restart scrambled windows (some fullscreen, some messy tiling): `beforeTermination` ran legacy fullscreen-resize loop omitting `monitorVisibleRect.topLeftCorner`, release builds ignored `SIGTERM`/`osascript quit`, startup drew un-reconciled tree before daemon ran (4–7 s), `aerospace-top-gap.sh` clashed with `[gaps]`|V68,V69,V71,V74,V75
+B14|2026-12-15|V74 saved `server_provenance` only at gate resolution or when one already existed: daemon installed w/o provenance → first AeroSpace restart compares `source-instance` vs none → fallback drops `rule_floated` (would fail T73)|V82
+B15|2026-12-15|T65 prototype missed ≥80% bar (18/36 = 50.0%; multi-window 9/27 = 33.3%): AppKit `NSPersistentUIManager` (TextEdit/Preview/Terminal) ignores `AXUIElement` frame writes (Pass 1 = 0/21) and restores newly created windows in reversed `CGWindowID` order (Pass 2 = 3/21); Safari + single-window autosave apps hit 15/15 (Pass 1 14/14 at 0 px); baseline `refresh()` does 0 frame/title reads and lacks true per-app registration batching|Layer 2 (T66-T70, T74) deferred to #10; future V80 prototype must test daily drivers (Chrome/kitty/VS Code) at 0 ms creation + evaluate Pass 0 salted `AXDocument`/unique-title hash
+B16|2026-12-15|After SIGKILL restart `PrivateSpace.restore` tagged 12 hidden-workspace windows stranded (post-move `spaceIds` disjoint from user Spaces) though new PrivateSpace held them (journal space 4699 `windowIds`) and they unhid fine; `hasStrandedRecoveryWindows` latches for server lifetime (`PrivateSpace.swift:51`, ⊥ re-check) → C37 gate blocks every checkpoint incl. quit `flushSync` → snapshot stays at dead instance gen 10 → next restart restores stale tree + daemon sees `source-instance` ≠ saved provenance → V74 fallback drops `rule_floated`|V83
+B17|2026-12-15|T73 cell C: snapshot gen 10 recorded focus `1`/277760 ~2 s after live focus read `T`/276904 (after 2× `workspace-back-and-forth`); daemon ran 0 commands meanwhile; restore reproduced gen 10 faithfully. Cause unknown (suspect late macOS activation of Firefox from first back-and-forth)|closed 2026-12-15: not reproduced in C3, E, F or A3–C4; later focus diffs were user clicks (user ruling)
+B18|2026-12-15|T73 cell D: TextEdit window opened while AeroSpace was down at frame (400,300,1000×600) on Studio (center on Studio, T visible there) arrived tiled on ws `1` on built-in, beside Firefox: startup registration (`MacWindow.getOrRegister`, `isStartup` → `monitorApproximation.visibleWorkspace`) runs before `applyPendingRestoreIfNeeded` sets saved visibility, so Studio most likely still showed its fresh-start ws `1` (inferred from code order + landing ws, not observed); restore then moved ws `1` (with the orphan) back to built-in → T exclusive tiling never saw the arrival|V84
+B19|2026-12-15|T73 cell H (`experimental-native-tabs` toggle): V74 fallback cleared `rule_floated`, but Layer 1 AeroSpace restored the float on T (274943 stayed floating), so `plan_converge` (only tiled or already-rule-floated candidates) saw a user float, issued no command, and recorded nothing → `rule_floated` = {} for good; retile-on-leave lost. Same loss on any fallback after a restored session (e.g. provenance mismatch, B16)|V85
