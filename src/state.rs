@@ -34,6 +34,18 @@ pub struct Persisted {
     /// Workspace-template records by workspace (V41): what the last completed rebuild built.
     #[serde(default)]
     pub template_records: TemplateRecords,
+    /// V74, V82: the AeroSpace server run these records belong to. A restart is judged against it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_provenance: Option<ServerProvenance>,
+}
+
+/// I.rst.probe: the server run whose window ids the records hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerProvenance {
+    pub server_instance: String,
+    /// The checkpoint that server run restored from, when it restored one.
+    #[serde(default)]
+    pub checkpoint_generation: Option<u64>,
 }
 
 pub type TemplateRecords = BTreeMap<String, TemplateRecord>;
@@ -62,6 +74,11 @@ pub struct TilingMemory {
     /// The last converged effective rule by workspace, updated only when its converge completes.
     #[serde(default)]
     pub records: BTreeMap<String, RuleRecord>,
+    /// V85: rule floats carried by workspace and app across a fallback after a restored session.
+    /// AeroSpace kept those floats but their ids are not trusted, so the workspace's next first-run
+    /// converge adopts floating windows of those apps up to the count, then drops the carry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub carried_floats: BTreeMap<String, BTreeMap<String, u32>>,
 }
 
 /// Keyed (window id, bundle id): a `CGWindowID` is recycled after close, the bundle id tells

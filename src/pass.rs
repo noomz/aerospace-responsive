@@ -1407,7 +1407,7 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
     #[test]
     fn v60_a_push_refused_once_rereads_and_retries_with_the_fresh_instance() {
         let mut f = native_fake(2);
-        f.replace_on_push = Some(crate::testutil::FakeNative { instance: "S2".into(), store: Default::default() });
+        f.replace_on_push = Some(crate::testutil::FakeNative { instance: "S2".into(), ..Default::default() });
         let mut disk = Disk::default();
         ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
         let pushes: Vec<&Cmd> = f.log.iter().filter(|c| matches!(c, Cmd::PushTemplate { .. })).collect();
@@ -1424,7 +1424,7 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         let c = resolve(cfg, &desk3(), None).templates.iter().find(|d| d.template.workspace == "C").unwrap().template.clone();
         let held = crate::testutil::FakeTemplate { generation: 0, template: Some(native::export(&c).unwrap()), membership: None };
         f.native.as_mut().unwrap().store.insert("C".into(), held);
-        f.replace_on_push = Some(crate::testutil::FakeNative { instance: "S2".into(), store: Default::default() });
+        f.replace_on_push = Some(crate::testutil::FakeNative { instance: "S2".into(), ..Default::default() });
         f
     }
 
@@ -1483,7 +1483,7 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
     fn v44_an_abort_stops_the_sync_before_the_next_push_and_before_the_retry() {
         let abort = AtomicBool::new(false);
         let mut fake = tpl_fake(2).with_native("S1");
-        fake.replace_on_push = Some(crate::testutil::FakeNative { instance: "S2".into(), store: Default::default() });
+        fake.replace_on_push = Some(crate::testutil::FakeNative { instance: "S2".into(), ..Default::default() });
         let mut f = native::Guarded::new(Trip { f: fake, on: |c| matches!(c, Cmd::PushTemplate { .. }), trap: Trap::Abort, abort: Some(&abort) });
         let rep = tpass(&mut f, &tpl_cfg(D_TPL), &mut Disk::default(), &[], &abort).unwrap();
         let pushes: Vec<&Cmd> = f.f.log.iter().filter(|c| matches!(c, Cmd::PushTemplate { .. })).collect();
@@ -1496,7 +1496,7 @@ tree = [{ app = "line" }, [{ app = "igcl" }, { app = "msgr" }]]
         let mut f = native_fake(2);
         let t = resolve(&tpl_cfg(""), &desk3(), None).templates[0].template.clone();
         let theirs = crate::testutil::FakeTemplate { generation: 5, template: Some(native::export(&t).unwrap()), membership: None };
-        f.replace_on_push = Some(crate::testutil::FakeNative { instance: "S1".into(), store: BTreeMap::from([("C".to_string(), theirs)]) });
+        f.replace_on_push = Some(crate::testutil::FakeNative { instance: "S1".into(), store: BTreeMap::from([("C".to_string(), theirs)]), session: None });
         let mut disk = Disk::default();
         ok_pass(&mut f, &tpl_cfg(""), &mut disk, &[]);
         assert_eq!(f.log.iter().filter(|c| matches!(c, Cmd::PushTemplate { .. })).count(), 1, "stale, and nothing left to retry: {:?}", f.log);

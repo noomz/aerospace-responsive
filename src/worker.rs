@@ -10,9 +10,10 @@ use crate::native;
 use crate::paths;
 use crate::pass::{self, PassReport};
 use crate::render::{self, LastPass, MonitorView, PinView, StatusView, TemplateStatus, TilingStatus};
+use crate::restart::{self, Gate, Verdict};
 use crate::restore::{self, RestoreCtx};
 use crate::rules::{self, ProfileMode, Resolved};
-use crate::state::{self, Class, Persisted, Pin, TemplateRecords, TilingMemory, Warnings};
+use crate::state::{self, Class, Persisted, Pin, ServerProvenance, TemplateRecords, TilingMemory, Warnings};
 use crate::template;
 use crate::tiling::{self, Leave, Plan, Rule};
 use crate::world::{self, WinInfo};
@@ -46,8 +47,9 @@ pub enum Msg {
     Request(Request, Sender<Response>),
     /// From the subscribe child: handled at the next `recv`, never debounced, never arms a
     /// pass or sets the abort flag (V12). `window-detected` is the exception: it arms a
-    /// debounced verify (`Trigger::WindowDetected`).
-    Window(WindowEvent),
+    /// debounced verify (`Trigger::WindowDetected`). `child` names the subscribe child that read
+    /// it: a line from a child of an earlier server run is discarded (V74).
+    Window { child: u64, ev: WindowEvent },
     /// The subscribe child ended on its own: the capability probe (V14). `child` names the
     /// child, so a stale report is ignored.
     SubscribeExit { child: u64, code: Option<i32>, stderr: String },
@@ -126,6 +128,12 @@ pub struct Worker<A: Aero, S: FnMut() -> Vec<Screen>> {
     /// Arrivals (`window-moved`) per workspace since the queue was last drained: a template
     /// rebuild waits until every queued event is judged (V45, V47).
     arrivals: std::collections::BTreeMap<String, BTreeSet<u32>>,
+    /// V74: AeroSpace server runs seen by this daemon run.
+    server_gen: u64,
+    /// V74: whether the records may be used after an AeroSpace (or daemon) restart.
+    gate: Gate,
+    /// The server provenance as `state.json` had it: observe mode writes this back (V74, V82).
+    provenance_on_disk: Option<ServerProvenance>,
 }
 
 fn reply_all(waiters: Vec<Sender<Response>>, r: Response) {
@@ -153,6 +161,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         let persisted = Persisted::load(&state_path);
         let tiling_on_disk = persisted.exclusive_tiling.clone();
         let templates_on_disk = persisted.template_records.clone();
+        let provenance_on_disk = persisted.server_provenance.clone();
         let mut w = Worker {
             aero: native::Guarded::new(aero),
             screens,
@@ -184,6 +193,9 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
             tiling_on_disk,
             templates_on_disk,
             arrivals: Default::default(),
+            server_gen: 0,
+            gate: Gate::Idle,
+            provenance_on_disk,
         };
         let _ = w.load_config();
         w
@@ -197,7 +209,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
     pub fn run(mut self, rx: Receiver<Msg>) {
         loop {
             let menu_poll = self.config.gaps.as_ref().filter(|g| g.add_menu_bar_height_when_single_monitor).map(|_| self.menu_bar_poll);
-            let due = [self.pending.as_ref().map(|p| p.due), self.backstop, self.sub_retry_at, menu_poll].into_iter().flatten().min();
+            let due = [self.pending.as_ref().map(|p| p.due), self.backstop, self.sub_retry_at, self.gate.retry_at(), menu_poll].into_iter().flatten().min();
             let msg = match due {
                 None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 Some(d) => rx.recv_timeout(d.saturating_duration_since(Instant::now())),
@@ -232,7 +244,9 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
                 self.arm(Trigger::Unlock, false, None);
             }
             Msg::Trigger(Trigger::Startup) => {
+                self.startup_probe();
                 self.ensure_subscription();
+                self.resolve_gate();
                 self.arm(Trigger::Startup, true, None);
             }
             Msg::Trigger(t) => self.arm(t, true, None),
@@ -240,11 +254,16 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
                 self.aero_socket(up);
                 if up {
                     self.ensure_subscription();
+                    self.resolve_gate(); // after the new child: its events buffer meanwhile
                 }
             }
             Msg::Request(req, reply) => self.request(req, reply),
-            Msg::Window(WindowEvent::WindowDetected {}) => self.arm(Trigger::WindowDetected, false, None),
-            Msg::Window(ev) => self.window_event(ev),
+            Msg::Window { child, .. } if child != self.sub_gen => {} // V74: an earlier child's line
+            Msg::Window { ev: WindowEvent::WindowDetected {}, .. } => self.arm(Trigger::WindowDetected, false, None),
+            Msg::Window { ev, .. } => match &mut self.gate {
+                Gate::Pending { buffered, .. } => buffered.push(ev),
+                Gate::Idle => self.window_event(ev),
+            },
             Msg::SubscribeExit { child, code, stderr } => {
                 if child == self.sub_gen && self.sub.take().is_some() {
                     let how = code.map_or("aerospace subscribe was killed".into(), |c| format!("aerospace subscribe exited {c}"));
@@ -268,6 +287,9 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
                     self.arm(Trigger::Unlock, false, None);
                 }
             }
+        }
+        if self.gate.retry_at().is_some_and(|t| t <= now) {
+            self.resolve_gate(); // schedules the next retry, if any is left
         }
         if self.backstop.is_some_and(|b| b <= now) {
             self.backstop = None;
@@ -310,22 +332,11 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
             self.warn_native();
         }
         self.aero_up = up;
-        // V51: window ids restart with the server, so every record is void. Only on the edge:
-        // the watcher also reports a socket that was already up when the daemon started.
-        if came_back && !self.persisted.template_records.is_empty() {
-            self.persisted.template_records.clear();
-            crate::log!("workspace template: AeroSpace restarted; every record dropped");
-            self.save_state();
-        }
-        // V67: AeroSpace keeps no float state, so a new server run re-tiles every rule float and
-        // its first diff seeds silently (V17). Dropping the rule records makes the next pass
-        // converge each ruled workspace as a first run; the floats memory is void with them.
-        let tiling = &mut self.persisted.exclusive_tiling;
-        if came_back && !(tiling.records.is_empty() && tiling.rule_floated.is_empty()) {
-            tiling.records.clear();
-            tiling.rule_floated.clear();
-            crate::log!("exclusive tiling: AeroSpace restarted; every ruled workspace converges at the next pass");
-            self.save_state();
+        // V74: a new server run may or may not keep the old run's window ids; the records wait
+        // until its probe says which. Only on the edge: the watcher also reports a socket that
+        // was already up when the daemon started.
+        if came_back {
+            self.enter_gate(false);
         }
         if up {
             crate::log!("AeroSpace socket present; backstop pass in {}s", BACKSTOP_DELAY.as_secs());
@@ -344,6 +355,17 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         if !self.aero_up {
             crate::log!("pass skipped: AeroSpace is not running");
             return reply_all(p.waiters, Response::err("AeroSpace is not running"));
+        }
+        // V74: no pass converges against records a restart may have voided. A scheduled retry
+        // probes for it; only once those are spent does the pass probe itself.
+        if self.gate.retry_at().is_some() || !self.resolve_gate() {
+            return match self.gate.retry_at() {
+                Some(due) => {
+                    crate::log!("pass ({:?}) deferred: AeroSpace restarted and its session is not known yet", p.trigger);
+                    self.pending = Some(Pending { due, ..p });
+                }
+                None => reply_all(p.waiters, Response::err(format!("AeroSpace restarted and its session is not known yet: {}", self.gate_why()))),
+            };
         }
         self.abort.store(false, Ordering::SeqCst);
         let ds = match self.gate() {
@@ -393,6 +415,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         let mem = pass::Memory { tiling: &mut self.persisted.exclusive_tiling, templates: &mut self.persisted.template_records, save: &mut save };
         let result = pass::run_pass(&mut self.aero, &r, &ds, &pinned, &self.abort, Some(mem), live);
         self.warn_native();
+        self.note_server();
         if self.persisted.exclusive_tiling != before {
             self.save_state(); // also after an error: memory follows each executed command
         }
@@ -768,12 +791,160 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
 
     fn save_state(&mut self) {
         let saved = if self.observe {
-            &Persisted { exclusive_tiling: self.tiling_on_disk.clone(), template_records: self.templates_on_disk.clone(), ..self.persisted.clone() }
+            &Persisted {
+                exclusive_tiling: self.tiling_on_disk.clone(),
+                template_records: self.templates_on_disk.clone(),
+                server_provenance: self.provenance_on_disk.clone(),
+                ..self.persisted.clone()
+            }
         } else {
             &self.persisted
         };
         if let Err(e) = saved.save(&self.state_path) {
             crate::log!("cannot save state: {e:#}");
+        }
+    }
+
+    // ---------- AeroSpace restarts: the records' gate (V74, V82) ----------
+
+    /// V74: hold every record-dependent write until a probe says whether the window ids
+    /// survived. `initial` = daemon startup: nothing transient to clear, and one probe only.
+    fn enter_gate(&mut self, initial: bool) {
+        self.server_gen += 1;
+        if !initial {
+            if self.sub.take().is_some() {
+                crate::log!("exclusive tiling: subscribe child of the previous AeroSpace run retired");
+            }
+            self.known.clear();
+            self.arrivals.clear();
+            self.restore = None;
+        }
+        let retries = if initial { restart::RETRY.len() } else { 0 };
+        self.gate = Gate::Pending { server_gen: self.server_gen, buffered: vec![], retries, retry_at: None, why: "not probed yet".into() };
+    }
+
+    /// Daemon startup: a saved provenance is checked once (V74); without one, the server run
+    /// is recorded so its first restart can be judged (V82).
+    fn startup_probe(&mut self) {
+        if !self.aero_up {
+            return; // its socket appearing is a restart edge
+        }
+        if self.persisted.server_provenance.is_some() {
+            self.enter_gate(true);
+        } else if self.config.wants_window_events()
+            && let native::Probe::Present(l) = self.aero.templates()
+        {
+            self.persisted.server_provenance = Some(restart::provenance_of(&l));
+            self.save_state();
+        }
+    }
+
+    fn gate_why(&self) -> String {
+        match &self.gate {
+            Gate::Pending { why, .. } => why.clone(),
+            Gate::Idle => String::new(),
+        }
+    }
+
+    /// V74: probe once if the gate is pending. True when it is (now) idle.
+    fn resolve_gate(&mut self) -> bool {
+        if !self.gate.is_pending() {
+            return true;
+        }
+        if !self.aero_up {
+            // No timer while it is down, or a past-due retry would spin the loop: its socket
+            // coming back re-enters the gate fresh.
+            if let Gate::Pending { retry_at, .. } = &mut self.gate {
+                *retry_at = None;
+            }
+            return false;
+        }
+        let v = restart::verdict(self.persisted.server_provenance.as_ref(), &self.aero.templates());
+        if let Verdict::Wait(e) = &v {
+            if let Gate::Pending { retries, retry_at, why, .. } = &mut self.gate {
+                *why = format!("its template store did not answer ({e})");
+                *retry_at = restart::RETRY.get(*retries).map(|d| Instant::now() + *d);
+                *retries += usize::from(retry_at.is_some());
+                let next = retry_at.map_or("later triggers retry".into(), |_| format!("retry {}", *retries));
+                crate::log!("AeroSpace restart: {why}; records held, {next}");
+            }
+            return false;
+        }
+        let Gate::Pending { buffered, .. } = std::mem::take(&mut self.gate) else { unreachable!("checked above") };
+        self.apply_verdict(&v, buffered);
+        true
+    }
+
+    /// V74: the records follow the verdict, then the resync (V14) and the buffered events.
+    fn apply_verdict(&mut self, v: &Verdict, buffered: Vec<WindowEvent>) {
+        restart::apply(v, &mut self.persisted);
+        let mut judged = BTreeMap::new();
+        match v {
+            Verdict::Wait(_) => unreachable!("resolve_gate keeps waiting"),
+            Verdict::DaemonOnly => crate::log!("AeroSpace restart check: same server run; every record kept"),
+            Verdict::Restored { restored, unmatched, .. } => {
+                crate::log!("AeroSpace restart: session restored ({} windows); records kept, {} new windows judged", restored.len(), unmatched.len());
+                self.save_state();
+                judged = self.judge_unmatched(restored, unmatched);
+            }
+            Verdict::Fallback { why, .. } => {
+                crate::log!("AeroSpace restarted ({why}): every workspace-template record dropped; every ruled workspace converges at the next pass");
+                self.save_state();
+            }
+        }
+        self.resync();
+        for ev in buffered {
+            // Already judged as an unmatched arrival where its event puts it: not twice.
+            if let WindowEvent::WindowMoved { id, workspace, .. } = &ev
+                && judged.get(id) == Some(workspace)
+            {
+                continue;
+            }
+            self.window_event(ev);
+        }
+    }
+
+    /// V74, V22: windows AeroSpace did not restore are arrivals, judged once in ascending id
+    /// order against the restored windows and the arrivals judged before them.
+    fn judge_unmatched(&mut self, restored: &BTreeSet<u32>, unmatched: &[u32]) -> BTreeMap<u32, String> {
+        let wins = match self.aero.window_details() {
+            Ok(w) => w,
+            Err(e) => {
+                crate::log!("AeroSpace restart: window read failed; new windows left to their own events: {e:#}");
+                return BTreeMap::new();
+            }
+        };
+        self.known = wins.iter().filter(|w| restored.contains(&w.id)).map(|w| (w.id, w.workspace.clone())).collect();
+        let rules = self.current_rules();
+        let mut judged = BTreeMap::new();
+        for id in unmatched {
+            let Some(ws) = wins.iter().find(|w| w.id == *id).map(|w| w.workspace.clone()) else { continue };
+            self.known.insert(*id, ws.clone());
+            self.arrivals.entry(ws.clone()).or_default().insert(*id);
+            judged.insert(*id, ws.clone());
+            if let Some(rule) = rules.iter().find(|r| r.workspace == ws).cloned() {
+                self.decide_moved(*id, &ws, Some(&rule), false, &rules);
+            }
+        }
+        judged
+    }
+
+    /// After a pass's sync: record the first server run seen (V82); a different run under an
+    /// idle gate is a restart no socket edge reported, so it is judged as one (V74).
+    fn note_server(&mut self) {
+        let native::Native::Present { instance } = &self.aero.guard.synced.support else { return };
+        match &self.persisted.server_provenance {
+            None => {
+                self.persisted.server_provenance = Some(ServerProvenance { server_instance: instance.clone(), checkpoint_generation: None });
+                self.save_state();
+            }
+            Some(p) if p.server_instance != *instance && !self.gate.is_pending() => {
+                crate::log!("AeroSpace server run changed under a pass; checking its session");
+                self.enter_gate(false);
+                self.ensure_subscription();
+                self.resolve_gate();
+            }
+            Some(_) => {}
         }
     }
 
@@ -809,7 +980,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         let sink = Box::new(move |l: SubLine| match l {
             SubLine::Line(line) => {
                 for ev in aero::parse_events(&line) {
-                    let _ = tx.send(Msg::Window(ev));
+                    let _ = tx.send(Msg::Window { child, ev });
                 }
             }
             SubLine::Exit { code, stderr } => {
@@ -822,7 +993,9 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
                 self.inert = None;
                 self.warnings.clear(Class::ExclusiveTiling);
                 crate::log!("exclusive tiling: subscribe child started");
-                self.resync();
+                if !self.gate.is_pending() {
+                    self.resync(); // else the gate's resolution resyncs (V74)
+                }
             }
             Err(e) => self.sub_failed("aerospace subscribe could not start".into(), format!("{e:#}")),
         }
@@ -980,6 +1153,9 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
     /// there. V61 a: an arrival on an owned, applying workspace is AeroSpace's and costs no read.
     /// Never debounced.
     pub fn queue_drained(&mut self) {
+        if self.gate.is_pending() {
+            return; // V74: the arrivals wait with the records
+        }
         let arrivals = std::mem::take(&mut self.arrivals);
         // Before the first gated pass, that pass decides (V40 a).
         let (false, Some(ds), true) = (arrivals.is_empty(), self.last_ds.clone(), self.aero_up) else { return };
@@ -1116,7 +1292,8 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
     /// The refresh asks before it draws. Answer from the census it sent. Never call AeroSpace
     /// here: the caller is inside that refresh, and a CLI call waits for it to finish.
     fn pre_layout(&mut self, mut windows: Vec<WinInfo>, moved: Vec<u32>) -> Response {
-        if self.observe {
+        // V74: while a restart is unresolved, answer at once and probe nothing (V37).
+        if self.observe || self.gate.is_pending() {
             return Response::ok("", json!([]));
         }
         // No subscription: the rule is inert (C3), and no event would follow up.
@@ -1274,7 +1451,20 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
         Ok(Response::ok(text, j))
     }
 
+    /// V74: while a restart is unresolved, peek at what its resolution would leave without
+    /// consuming the gate: the records change in-process for this answer only.
     fn dry_run(&mut self, path: Option<PathBuf>) -> Result<Response, String> {
+        if !self.gate.is_pending() || !self.aero_up {
+            return self.dry_run_now(path);
+        }
+        let kept = self.persisted.clone();
+        restart::apply(&restart::verdict(kept.server_provenance.as_ref(), &self.aero.templates()), &mut self.persisted);
+        let out = self.dry_run_now(path);
+        self.persisted = kept;
+        out
+    }
+
+    fn dry_run_now(&mut self, path: Option<PathBuf>) -> Result<Response, String> {
         let cfg = self.candidate(path)?;
         let ds = self.world()?;
         let r = rules::resolve(&cfg, &ds, self.persisted.lock.as_deref());
@@ -1522,6 +1712,15 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
 }
 
 #[cfg(test)]
+impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
+    /// A line from the current subscribe child.
+    fn win(&mut self, ev: WindowEvent) {
+        let child = self.sub_gen;
+        self.handle(Msg::Window { child, ev });
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::aero::{Aero, Cmd};
@@ -1765,8 +1964,8 @@ mod tests {
     /// Rules on T and C, both kitty-only with one slot.
     const RULE_TC: &str = "\n[[exclusive-tiling]]\nworkspaces = [\"T\", \"C\"]\ntiling-allowlist = [{ app = \"net.kovidgoyal.kitty\", max-tiled = 1 }]\n";
 
-    fn moved(id: u32, ws: &str, prev: Option<&str>, app: &str) -> Msg {
-        Msg::Window(WindowEvent::WindowMoved { id, workspace: ws.into(), prev_workspace: prev.map(Into::into), app: app.into() })
+    fn moved(id: u32, ws: &str, prev: Option<&str>, app: &str) -> WindowEvent {
+        WindowEvent::WindowMoved { id, workspace: ws.into(), prev_workspace: prev.map(Into::into), app: app.into() }
     }
 
     /// A live worker (child running) on `extra`, the fake as given.
@@ -1787,7 +1986,7 @@ mod tests {
         // One at a time, as windows open: the limit counts what is tiled at each arrival (V3).
         for (id, app, floating) in [(500, "com.apple.Safari", false), (501, KITTY, false), (502, KITTY, false), (503, "com.apple.Preview", true)] {
             w.aero.add_window("T", id, app, "", floating);
-            w.handle(moved(id, "T", None, app));
+            w.win(moved(id, "T", None, app));
         }
         assert_eq!(w.aero.log, [Cmd::Float { id: 500 }, Cmd::Float { id: 502 }], "Safari not allowlisted; second kitty over the limit");
         assert_eq!(floated(&w, "T"), [500, 502]);
@@ -1811,7 +2010,7 @@ mod tests {
         assert_eq!(Persisted::load(&d.path().join("state.json")).exclusive_tiling, w.persisted.exclusive_tiling);
         // The fork applies the float, then broadcasts. The event sees a floating window and stops.
         w.aero.set_floating(700, true);
-        w.handle(moved(700, "T", None, "com.apple.Safari"));
+        w.win(moved(700, "T", None, "com.apple.Safari"));
         assert!(w.aero.log.is_empty(), "already judged: {:?}", w.aero.log);
     }
 
@@ -1825,7 +2024,7 @@ mod tests {
         w.aero.add_window("T", 700, "com.apple.Safari", "GitHub", false);
         let wins = w.aero.window_details().unwrap();
         ask(&mut w, Request::PreLayout { windows: wins, moved: vec![700] });
-        w.handle(moved(700, "T", None, "com.apple.Safari"));
+        w.win(moved(700, "T", None, "com.apple.Safari"));
         assert_eq!(w.aero.log, [Cmd::Float { id: 700 }]);
         assert!(floated(&w, "T").contains(&700));
     }
@@ -1842,8 +2041,8 @@ mod tests {
         ask(&mut w, Request::PreLayout { windows: wins, moved: vec![700] });
         w.aero.set_floating(700, true);
         w.aero.move_window(700, "1");
-        w.handle(moved(700, "T", None, "com.apple.Safari"));
-        w.handle(moved(700, "1", Some("T"), "com.apple.Safari"));
+        w.win(moved(700, "T", None, "com.apple.Safari"));
+        w.win(moved(700, "1", Some("T"), "com.apple.Safari"));
         assert_eq!(w.aero.log, [Cmd::Tile { id: 700 }]);
         assert!(w.persisted.exclusive_tiling.floated_on(700, "com.apple.Safari").is_none());
     }
@@ -1866,7 +2065,7 @@ mod tests {
         w.handle(Msg::Trigger(Trigger::Startup));
         w.tick(later());
         w.aero.add_window("T", 700, "com.apple.Safari", "GitHub", false);
-        w.handle(moved(700, "T", None, "com.apple.Safari")); // floated by the rule, recorded
+        w.win(moved(700, "T", None, "com.apple.Safari")); // floated by the rule, recorded
         assert!(floated(&w, "T").contains(&700));
         w.aero.log.clear();
         w.aero.move_window(700, "1");
@@ -1874,7 +2073,7 @@ mod tests {
         let r = ask(&mut w, Request::PreLayout { windows: wins, moved: vec![700] });
         assert_eq!(r.json, serde_json::json!([{ "kind": "tile", "id": 700 }]));
         // Not applied: the window is still floating when its event arrives.
-        w.handle(moved(700, "1", Some("T"), "com.apple.Safari"));
+        w.win(moved(700, "1", Some("T"), "com.apple.Safari"));
         assert_eq!(w.aero.log, [Cmd::Tile { id: 700 }]);
         assert!(w.persisted.exclusive_tiling.floated_on(700, "com.apple.Safari").is_none());
     }
@@ -1885,14 +2084,14 @@ mod tests {
         w.handle(Msg::Trigger(Trigger::Startup));
         w.tick(later());
         w.aero.add_window("T", 700, "com.apple.Safari", "GitHub", false);
-        w.handle(moved(700, "T", None, "com.apple.Safari"));
+        w.win(moved(700, "T", None, "com.apple.Safari"));
         w.aero.log.clear();
         w.aero.move_window(700, "1");
         let wins = w.aero.window_details().unwrap();
         ask(&mut w, Request::PreLayout { windows: wins, moved: vec![700] });
         assert!(w.persisted.exclusive_tiling.floated_on(700, "com.apple.Safari").is_some(), "the record waits for the event");
         w.aero.set_floating(700, false); // the fork applied `layout tiling`
-        w.handle(moved(700, "1", Some("T"), "com.apple.Safari"));
+        w.win(moved(700, "1", Some("T"), "com.apple.Safari"));
         assert!(w.aero.log.is_empty(), "{:?}", w.aero.log);
         assert!(w.persisted.exclusive_tiling.floated_on(700, "com.apple.Safari").is_none());
     }
@@ -1905,21 +2104,21 @@ mod tests {
         w.handle(Msg::Trigger(Trigger::Startup));
         w.tick(later());
         w.aero.add_window("T", 300, KITTY, "incumbent", false);
-        w.handle(moved(300, "T", None, KITTY));
+        w.win(moved(300, "T", None, KITTY));
         w.aero.add_window("T", 301, KITTY, "late", false);
         let wins = w.aero.window_details().unwrap();
         let r = ask(&mut w, Request::PreLayout { windows: wins, moved: vec![301] });
         assert_eq!(r.json, serde_json::json!([{ "kind": "float", "id": 301 }]));
         w.aero.close_window(300);
-        w.handle(Msg::Window(WindowEvent::WindowClosed { id: 300, workspace: "T".into(), app: KITTY.into() }));
+        w.win(WindowEvent::WindowClosed { id: 300, workspace: "T".into(), app: KITTY.into() });
         w.aero.log.clear();
-        w.handle(moved(301, "T", None, KITTY));
+        w.win(moved(301, "T", None, KITTY));
         assert!(w.aero.log.is_empty(), "admitted: {:?}", w.aero.log);
         assert!(w.persisted.exclusive_tiling.floated_on(301, KITTY).is_none(), "no false ownership");
         // You float it by hand and move it: the daemon leaves it alone.
         w.aero.set_floating(301, true);
         w.aero.move_window(301, "1");
-        w.handle(moved(301, "1", Some("T"), KITTY));
+        w.win(moved(301, "1", Some("T"), KITTY));
         assert!(w.aero.log.is_empty(), "{:?}", w.aero.log);
     }
 
@@ -1933,8 +2132,8 @@ mod tests {
         w.aero.add_window("T", 301, KITTY, "late", false);
         let stale = w.aero.window_details().unwrap(); // census taken while 300 was still tiled
         w.aero.set_floating(300, true); // you float the incumbent: the slot is free
-        w.handle(moved(300, "T", None, KITTY));
-        w.handle(moved(301, "T", None, KITTY));
+        w.win(moved(300, "T", None, KITTY));
+        w.win(moved(301, "T", None, KITTY));
         w.aero.log.clear();
         let r = ask(&mut w, Request::PreLayout { windows: stale, moved: vec![301] });
         assert_eq!(r.json, serde_json::json!([]), "already judged by its event");
@@ -1961,12 +2160,12 @@ mod tests {
         let (mut w, _d) = live(docked(), RULE);
         w.aero.add_window("1", 520, KITTY, "first", false);
         w.aero.add_window("1", 510, KITTY, "second", false);
-        w.handle(moved(520, "1", None, KITTY));
-        w.handle(moved(510, "1", None, KITTY));
+        w.win(moved(520, "1", None, KITTY));
+        w.win(moved(510, "1", None, KITTY));
         w.aero.move_window(520, "T");
         w.aero.move_window(510, "T");
-        w.handle(moved(520, "T", Some("1"), KITTY));
-        w.handle(moved(510, "T", Some("1"), KITTY));
+        w.win(moved(520, "T", Some("1"), KITTY));
+        w.win(moved(510, "T", Some("1"), KITTY));
         assert_eq!(w.aero.log, [Cmd::Float { id: 510 }]);
         assert_eq!(floated(&w, "T"), [510]);
     }
@@ -1976,7 +2175,7 @@ mod tests {
         let mut fake = docked();
         fake.add_window("1", 500, "com.apple.Safari", "", false);
         let (mut w, _d) = live(fake, RULE);
-        w.handle(moved(500, "1", Some("2"), "com.apple.Safari"));
+        w.win(moved(500, "1", Some("2"), "com.apple.Safari"));
         assert!(w.aero.log.is_empty());
     }
 
@@ -1991,9 +2190,9 @@ mod tests {
         for (id, app) in [(600, "com.apple.Safari"), (601, "com.apple.Preview"), (602, KITTY)] {
             w.persisted.exclusive_tiling.insert("T", id, app);
         }
-        w.handle(moved(600, "1", Some("T"), "com.apple.Safari"));
-        w.handle(moved(601, "C", Some("T"), "com.apple.Preview"));
-        w.handle(moved(602, "C", Some("T"), KITTY));
+        w.win(moved(600, "1", Some("T"), "com.apple.Safari"));
+        w.win(moved(601, "C", Some("T"), "com.apple.Preview"));
+        w.win(moved(602, "C", Some("T"), KITTY));
         assert_eq!(w.aero.log, [Cmd::Tile { id: 600 }], "no rule on 1: re-tile");
         assert_eq!(floated(&w, "C"), [601, 602], "C floats Preview (not allowlisted) and kitty (603 holds the slot)");
         assert!(floated(&w, "T").is_empty());
@@ -2005,7 +2204,7 @@ mod tests {
         fake.add_window("C", 700, "com.apple.Safari", "", false); // you tiled it on T, then moved it
         let (mut w, _d) = live(fake, RULE_TC);
         w.persisted.exclusive_tiling.insert("T", 700, "com.apple.Safari");
-        w.handle(moved(700, "C", Some("T"), "com.apple.Safari"));
+        w.win(moved(700, "C", Some("T"), "com.apple.Safari"));
         assert_eq!(w.aero.log, [Cmd::Float { id: 700 }], "V6 drop, then V18 arrival on C");
         assert_eq!(floated(&w, "C"), [700]);
     }
@@ -2015,10 +2214,10 @@ mod tests {
         let mut fake = docked();
         fake.add_window("T", 800, "com.apple.Safari", "", false);
         let (mut w, d) = live(fake, RULE);
-        w.handle(moved(800, "T", None, "com.apple.Safari"));
+        w.win(moved(800, "T", None, "com.apple.Safari"));
         assert_eq!(floated(&w, "T"), [800]);
         w.aero.close_window(800);
-        w.handle(Msg::Window(WindowEvent::WindowClosed { id: 800, workspace: "T".into(), app: "com.apple.Safari".into() }));
+        w.win(WindowEvent::WindowClosed { id: 800, workspace: "T".into(), app: "com.apple.Safari".into() });
         assert!(w.persisted.exclusive_tiling.rule_floated.is_empty());
         assert!(Persisted::load(&d.path().join("state.json")).exclusive_tiling.rule_floated.is_empty());
     }
@@ -2125,7 +2324,7 @@ mod tests {
         w.tick(later());
         assert!(w.persisted.exclusive_tiling.records.contains_key("T"), "the converge counts as done in-process");
         w.aero.add_window("T", 401, "com.apple.Safari", "", false);
-        w.handle(moved(401, "T", None, "com.apple.Safari"));
+        w.win(moved(401, "T", None, "com.apple.Safari"));
         assert!(w.persisted.exclusive_tiling.floated_on(401, "com.apple.Safari").is_some());
         assert!(!w.aero.log.iter().any(|c| matches!(c, Cmd::Float { .. } | Cmd::Tile { .. })), "nothing executed");
         // Anything else that saves state (a pin) must not leak the in-process memory.
@@ -2243,7 +2442,7 @@ mod tests {
         w.tick(later());
         assert!(!w.aero.log.iter().any(|c| matches!(c, Cmd::Move { ws, .. } if ws == "1")));
         w.aero.ws.iter_mut().find(|w| w.name == "1").unwrap().windows = late;
-        w.handle(Msg::Window(WindowEvent::WindowDetected {}));
+        w.win(WindowEvent::WindowDetected {});
         assert!(w.pending.as_ref().is_some_and(|p| !p.full), "a detected window arms a verify, not a pass");
         w.tick(later());
         w.tick(later());
@@ -2374,7 +2573,7 @@ mod tests {
     fn a_verify_before_the_backstop_keeps_it_armed() {
         let (mut w, _d) = worker_with(docked(), all_screens(), false);
         w.handle(Msg::AeroSocket(true));
-        w.handle(Msg::Window(WindowEvent::WindowDetected {}));
+        w.win(WindowEvent::WindowDetected {});
         w.fire();
         assert!(w.backstop.is_some(), "only a full pass satisfies the backstop");
     }
@@ -2424,7 +2623,7 @@ mod tests {
         let (mut w, d) = tpl_worker("");
         for id in [49, 50] {
             w.aero.add_window("C", id, "msgr", "Messenger", false);
-            w.handle(moved(id, "C", None, "msgr"));
+            w.win(moved(id, "C", None, "msgr"));
         }
         assert!(w.aero.log.is_empty(), "no rebuild before the queue is drained: {:?}", w.aero.log);
         w.queue_drained();
@@ -2445,12 +2644,12 @@ mod tests {
     fn arrivals_elsewhere_or_on_a_pinned_template_workspace_send_nothing() {
         let (mut w, _d) = tpl_worker("");
         w.aero.add_window("T", 77, KITTY, "", false);
-        w.handle(moved(77, "T", None, KITTY));
+        w.win(moved(77, "T", None, KITTY));
         w.queue_drained();
         assert!(w.aero.log.is_empty(), "T has no template: {:?}", w.aero.log);
         w.persisted.pin(Pin { workspace: "C".into(), cg_id: 0, monitor_name: String::new() });
         w.aero.add_window("C", 49, "msgr", "Messenger", false);
-        w.handle(moved(49, "C", None, "msgr"));
+        w.win(moved(49, "C", None, "msgr"));
         w.queue_drained();
         assert!(w.aero.log.is_empty(), "V46: pinned: {:?}", w.aero.log);
     }
@@ -2459,12 +2658,12 @@ mod tests {
     fn an_arrival_the_rule_floats_triggers_no_rebuild_and_drops_the_record() {
         let rule = "\n[[exclusive-tiling]]\nworkspaces = [\"C\"]\ntiling-allowlist = [{ app = \"line\", max-tiled = 1 }, { app = \"igcl\", max-tiled = 1 }]\n";
         let (mut w, d) = tpl_worker(rule);
-        w.handle(moved(44, "C", None, "line"));
+        w.win(moved(44, "C", None, "line"));
         w.queue_drained();
         assert!(w.persisted.template_records.contains_key("C"), "first rebuild leaves a record");
         w.aero.log.clear();
         w.aero.add_window("C", 49, "msgr", "Messenger", false);
-        w.handle(moved(49, "C", None, "msgr"));
+        w.win(moved(49, "C", None, "msgr"));
         w.queue_drained();
         assert_eq!(w.aero.log, [Cmd::Float { id: 49 }], "floated, then not tiled: no rebuild (V40 b)");
         assert!(!w.persisted.template_records.contains_key("C"), "V52: the daemon's float drops the record");
@@ -2475,11 +2674,11 @@ mod tests {
     fn a_closed_window_leaves_the_record_without_commands() {
         let (mut w, d) = tpl_worker("");
         w.aero.add_window("C", 49, "msgr", "Messenger", false);
-        w.handle(moved(49, "C", None, "msgr"));
+        w.win(moved(49, "C", None, "msgr"));
         w.queue_drained();
         w.aero.log.clear();
         w.aero.close_window(49);
-        w.handle(Msg::Window(WindowEvent::WindowClosed { id: 49, workspace: "C".into(), app: "msgr".into() }));
+        w.win(WindowEvent::WindowClosed { id: 49, workspace: "C".into(), app: "msgr".into() });
         w.queue_drained();
         assert!(w.aero.log.is_empty(), "{:?}", w.aero.log);
         let rec = &Persisted::load(&d.path().join("state.json")).template_records["C"];
@@ -2574,7 +2773,7 @@ mod tests {
     #[test]
     fn a_retile_on_leave_drops_the_record_and_the_arrival_rebuilds() {
         let (mut w, _d) = tpl_worker(RULE);
-        w.handle(moved(44, "C", None, "line"));
+        w.win(moved(44, "C", None, "line"));
         w.queue_drained();
         assert!(w.persisted.template_records.contains_key("C"));
         // Kitty 77 was floated by T's rule; the user moves it to C, where no rule holds it.
@@ -2582,7 +2781,7 @@ mod tests {
         w.persisted.exclusive_tiling.insert("T", 77, KITTY);
         w.aero.move_window(77, "C");
         w.aero.log.clear();
-        w.handle(moved(77, "C", Some("T"), KITTY));
+        w.win(moved(77, "C", Some("T"), KITTY));
         assert_eq!(w.aero.log, [Cmd::Tile { id: 77 }]);
         assert!(!w.persisted.template_records.contains_key("C"), "V52: the daemon's tile drops the record");
         w.queue_drained();
@@ -2594,7 +2793,7 @@ mod tests {
     fn a_drain_rebuild_stopped_halfway_arms_one_repass() {
         let (mut w, _d) = tpl_worker("");
         w.aero.add_window("C", 49, "msgr", "Messenger", false);
-        w.handle(moved(49, "C", None, "msgr"));
+        w.win(moved(49, "C", None, "msgr"));
         w.abort.store(true, Ordering::SeqCst); // a display change mid-rebuild; a failed command takes the same branch
         w.queue_drained();
         assert!(!w.persisted.template_records.contains_key("C"), "no record after a partial rebuild (V41)");
@@ -2656,10 +2855,10 @@ mod tests {
         f.add_window("C", 49, "msgr", "Messenger", false);
         let (tx, rx) = mpsc::channel();
         let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
-        let inject = Inject { f, inject: Some((tx.clone(), vec![moved(50, "C", None, "msgr"), moved(51, "C", None, "msgr")])), log: log.clone() };
+        let inject = Inject { f, inject: Some((tx.clone(), vec![Msg::Window { child: 0, ev: moved(50, "C", None, "msgr") }, Msg::Window { child: 0, ev: moved(51, "C", None, "msgr") }])), log: log.clone() };
         let mut w = Worker::new(inject, all_screens(), cfg, dir.path().join("state.json"), true, false);
         w.last_ds = Some(desk3());
-        tx.send(moved(49, "C", None, "msgr")).unwrap();
+        tx.send(Msg::Window { child: 0, ev: moved(49, "C", None, "msgr") }).unwrap(); // no child spawned: generation 0
         drop(tx);
         w.run(rx); // returns once the inbox is drained and every sender is gone
         assert_eq!(flattens(&log.lock().unwrap()), 2, "one rebuild, then one for both events queued during it: {:?}", log.lock().unwrap());
@@ -2673,7 +2872,7 @@ mod tests {
     fn tpl_built() -> (TestWorker, tempfile::TempDir) {
         let (mut w, d) = tpl_worker("");
         w.aero.add_window("C", 49, "msgr", "Messenger", false);
-        w.handle(moved(49, "C", None, "msgr"));
+        w.win(moved(49, "C", None, "msgr"));
         w.queue_drained();
         assert!(w.persisted.template_records.contains_key("C"));
         w.aero.log.clear();
@@ -2749,7 +2948,7 @@ mod tests {
         let wins = w.aero.window_details().unwrap();
         let r = ask(&mut w, Request::PreLayout { windows: wins, moved: vec![49] });
         assert_eq!(r.json, serde_json::json!([]), "no rule, no answer");
-        w.handle(moved(49, "C", None, "msgr"));
+        w.win(moved(49, "C", None, "msgr"));
         w.queue_drained();
         assert_eq!(flattens(&w.aero.log), 1, "{:?}", w.aero.log);
     }
@@ -2796,7 +2995,7 @@ mod tests {
         assert!(w.aero.log.is_empty(), "--dry-run runs nothing");
         // An arrival queued before arrange: arrange already saw it, so the drain adds nothing (V47).
         w.aero.add_window("C", 50, "msgr", "Messenger", false);
-        w.handle(moved(50, "C", None, "msgr"));
+        w.win(moved(50, "C", None, "msgr"));
         let r = arrange(&mut w, Some("C"), false);
         assert_eq!(r.exit, 0, "{}", r.text);
         assert!(r.text.starts_with("arranged C: "), "{}", r.text);
@@ -2918,7 +3117,7 @@ mod tests {
         w.handle(Msg::Trigger(Trigger::Display));
         w.tick(later());
         w.aero.add_window("C", 49, "msgr", "Messenger", false);
-        w.handle(moved(49, "C", None, "msgr"));
+        w.win(moved(49, "C", None, "msgr"));
         w.queue_drained();
         w.handle(Msg::Trigger(Trigger::Unlock));
         w.tick(later());
@@ -2954,7 +3153,7 @@ mod tests {
         let (mut w, d) = native_built();
         let before = w.persisted.template_records["C"].clone();
         w.aero.add_window("C", 49, "msgr", "Messenger", false);
-        w.handle(moved(49, "C", None, "msgr"));
+        w.win(moved(49, "C", None, "msgr"));
         let queries = w.aero.queries;
         w.queue_drained();
         assert_eq!(w.aero.queries, queries, "V61 a: the drain makes no read");
@@ -2974,9 +3173,9 @@ mod tests {
     fn v61_the_third_arrival_with_its_window_detected_verify_sends_no_command() {
         let (mut w, _d) = native_built();
         w.aero.add_window("C", 49, "msgr", "Messenger", false);
-        w.handle(Msg::Window(WindowEvent::WindowDetected {}));
+        w.win(WindowEvent::WindowDetected {});
         assert!(w.pending.as_ref().is_some_and(|p| !p.full), "a verify is armed");
-        w.handle(moved(49, "C", None, "msgr"));
+        w.win(moved(49, "C", None, "msgr"));
         w.queue_drained();
         let queries = w.aero.queries;
         w.tick(later());
@@ -3000,7 +3199,7 @@ mod tests {
         // Docked: X on the landscape panel, where `when = builtin` fails. No pass runs there.
         w.aero.run(&Cmd::Move { ws: "X".into(), monitor: 3, target: "3".into() }).unwrap();
         w.aero.add_window("X", 49, "msgr", "Messenger", false);
-        w.handle(moved(49, "X", None, "msgr"));
+        w.win(moved(49, "X", None, "msgr"));
         w.aero.run(&Cmd::Move { ws: "X".into(), monitor: 2, target: "2".into() }).unwrap();
         assert!(w.pending.is_none());
         w.aero.log.clear();
@@ -3084,7 +3283,7 @@ mod tests {
         std::fs::write(d.path().join("cfg.toml"), format!("{EXAMPLE}{}", tpl_any())).unwrap();
         assert_eq!(ask(&mut w, Request::Reload).exit, 0);
         w.aero.add_window("C", 49, "msgr", "Messenger", false);
-        w.handle(moved(49, "C", None, "msgr"));
+        w.win(moved(49, "C", None, "msgr"));
         w.queue_drained();
         assert!(w.aero.log.is_empty(), "no legacy flatten or join: {:?}", w.aero.log);
         assert_eq!(w.aero.guard.tripped, 0);
@@ -3095,7 +3294,7 @@ mod tests {
     fn v60_an_arrival_after_a_reload_rebuilds_instead_of_recording_the_stale_projection() {
         let (mut w, _d) = native_reloaded_to_v();
         w.aero.add_window("C", 49, "msgr", "Messenger", false);
-        w.handle(moved(49, "C", None, "msgr"));
+        w.win(moved(49, "C", None, "msgr"));
         w.queue_drained();
         assert!(!w.aero.log.is_empty() && w.aero.guard.tripped == 0, "{:?}", w.aero.log);
         assert_eq!(root_axis(&w.aero.tree("C")), Some(Axis::V), "rebuilt to the new template, not AeroSpace's h projection");
@@ -3105,7 +3304,7 @@ mod tests {
     fn v60_explain_config_judges_drift_with_the_candidates_ownership() {
         let (mut w, d) = native_built();
         w.aero.add_window("C", 49, "msgr", "Messenger", false);
-        w.handle(moved(49, "C", None, "msgr"));
+        w.win(moved(49, "C", None, "msgr"));
         w.queue_drained(); // AeroSpace placed it
         w.handle(Msg::Trigger(Trigger::Display));
         w.tick(later()); // its `--apply` saves the record (V61 b)
@@ -3213,7 +3412,7 @@ mod tests {
         w.handle(Msg::AeroSocket(false));
         assert_eq!(w.aero.guard.synced.support, native::Native::Unknown);
         assert!(w.aero.guard.owned().is_empty(), "nothing is owned until a probe says so");
-        w.aero.native = Some(crate::testutil::FakeNative { instance: "S2".into(), store: Default::default() });
+        w.aero.native = Some(crate::testutil::FakeNative { instance: "S2".into(), ..Default::default() });
         w.handle(Msg::AeroSocket(true));
         w.tick(later()); // the backstop pass
         assert!(matches!(&w.aero.log[..], [Cmd::PushTemplate { payload, .. }, Cmd::ApplyTemplate { .. }] if payload.server_instance == "S2" && payload.generation == 0), "{:?}", w.aero.log);
@@ -3272,5 +3471,245 @@ mod tests {
         w.tick(later());
         assert!(w.aero.log.is_empty(), "V65: observe pushes and applies nothing: {:?}", w.aero.log);
         assert!(w.aero.guard.owned().is_empty(), "and owns nothing");
+    }
+
+    // ---------- V74, V82: AeroSpace restart gate (T63) ----------
+
+    fn session(source: &str, restored: &[u64], unmatched: &[u64]) -> crate::native::SessionInfo {
+        crate::native::SessionInfo {
+            restored: true,
+            source_instance: Some(source.into()),
+            checkpoint_generation: Some(7),
+            window_ids_stable: true,
+            restored_window_ids: restored.to_vec(),
+            unmatched_window_ids: unmatched.to_vec(),
+        }
+    }
+
+    fn disk(d: &tempfile::TempDir) -> Persisted {
+        Persisted::load(&d.path().join("state.json"))
+    }
+
+    /// kitty-on-T after its first run on fork server run S1: kitty 400 tiled, 105 rule-floated.
+    fn ruled_on_s1() -> (TestWorker, tempfile::TempDir) {
+        let mut fake = docked().with_native("S1");
+        fake.add_window("T", 400, KITTY, "", false);
+        let (mut w, d) = live(fake, RULE);
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(w.aero.log.contains(&Cmd::Float { id: 105 }), "first run floats T's non-kitty window");
+        (w, d)
+    }
+
+    /// AeroSpace goes down and comes back as run S2 with `session` (None = no session field).
+    fn restart_as_s2(w: &mut TestWorker, session: Option<crate::native::SessionInfo>) {
+        w.handle(Msg::AeroSocket(false));
+        let n = w.aero.native.as_mut().unwrap();
+        n.instance = "S2".into();
+        n.session = session;
+        w.aero.log.clear();
+        w.handle(Msg::AeroSocket(true));
+    }
+
+    #[test]
+    fn v82_the_first_run_records_provenance_so_the_first_restart_keeps_every_record() {
+        let (mut w, d) = ruled_on_s1();
+        assert_eq!(disk(&d).server_provenance.map(|p| p.server_instance), Some("S1".into()), "V82: recorded before any restart");
+        restart_as_s2(&mut w, Some(session("S1", &[400, 105], &[])));
+        let saved = disk(&d);
+        assert!(saved.exclusive_tiling.records.contains_key("T"), "V74: the rule record survives a restored restart");
+        assert!(floated(&w, "T").contains(&105) && saved.exclusive_tiling.rule_floated["T"].iter().any(|f| f.window_id == 105));
+        assert_eq!(saved.server_provenance, Some(ServerProvenance { server_instance: "S2".into(), checkpoint_generation: Some(7) }));
+        assert!(!w.gate.is_pending());
+        w.tick(later()); // the backstop pass
+        assert!(!w.aero.log.iter().any(|c| matches!(c, Cmd::Float { .. } | Cmd::Tile { .. })), "equal record: nothing converges: {:?}", w.aero.log);
+    }
+
+    #[test]
+    fn v74_a_restored_restart_prunes_floats_to_restored_windows_and_judges_new_ones_against_them() {
+        let (mut w, d) = ruled_on_s1();
+        w.aero.add_window("T", 107, "com.apple.Notes", "", false);
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        w.aero.run(&Cmd::Tile { id: 107 }).unwrap(); // you tile the converged float back by hand
+        w.persisted.exclusive_tiling.remove(107);
+        w.persisted.exclusive_tiling.insert("T", 990, "gone.app"); // a float that did not come back
+        // Opened while AeroSpace was down: a second kitty and a Safari, both tiled on T.
+        w.aero.add_window("T", 502, "com.apple.Safari", "", false);
+        w.aero.add_window("T", 501, KITTY, "", false);
+        restart_as_s2(&mut w, Some(session("S1", &[400, 105, 107], &[502, 501])));
+        assert_eq!(w.aero.log, [Cmd::Float { id: 501 }, Cmd::Float { id: 502 }], "ascending, against kitty 400: your hand tile 107 untouched");
+        let mut ids = floated(&w, "T");
+        ids.sort();
+        assert_eq!(ids, [105, 501, 502], "990 pruned: not restored");
+        assert!(disk(&d).exclusive_tiling.records.contains_key("T"));
+        w.aero.log.clear();
+        w.tick(later());
+        assert!(!w.aero.log.contains(&Cmd::Float { id: 107 }), "{:?}", w.aero.log);
+    }
+
+    #[test]
+    fn v74_c39_a_session_from_another_run_or_no_session_falls_back_to_v51_v67() {
+        for s in [None, Some(session("S0", &[400, 105], &[])), Some(crate::native::SessionInfo { window_ids_stable: false, ..session("S1", &[400, 105], &[]) })] {
+            let (mut w, d) = ruled_on_s1();
+            w.aero.set_floating(105, false);
+            restart_as_s2(&mut w, s.clone());
+            assert!(disk(&d).exclusive_tiling.records.is_empty() && floated(&w, "T").is_empty(), "{s:?}");
+            assert_eq!(disk(&d).server_provenance.map(|p| p.server_instance), Some("S2".into()));
+            w.tick(later());
+            assert!(w.aero.log.contains(&Cmd::Float { id: 105 }), "V67 re-converges: {s:?} {:?}", w.aero.log);
+        }
+    }
+
+    #[test]
+    fn v85_a_restored_session_fallback_carries_rule_floats_by_app_not_your_floats() {
+        let (mut w, d) = ruled_on_s1();
+        assert_eq!(floated(&w, "T"), [105]);
+        w.aero.add_window("T", 600, "com.apple.Preview", "", true); // your float
+        // Native tabs: ids not trusted, but Layer 1 restored the tree, so 105 is still floating (unlike V67).
+        restart_as_s2(&mut w, Some(crate::native::SessionInfo { window_ids_stable: false, ..session("S1", &[400, 105, 600], &[]) }));
+        assert!(floated(&w, "T").is_empty() && !disk(&d).exclusive_tiling.carried_floats.is_empty(), "fallback: carried, not floated");
+        w.tick(later());
+        assert!(!w.aero.log.iter().any(|c| matches!(c, Cmd::Float { .. } | Cmd::Tile { .. })), "adoption sends nothing: {:?}", w.aero.log);
+        assert_eq!(floated(&w, "T"), [105], "carried by app; your Preview 600 stays yours");
+        let saved = disk(&d);
+        assert!(saved.exclusive_tiling.carried_floats.is_empty() && saved.exclusive_tiling.records.contains_key("T"));
+    }
+
+    #[test]
+    fn v74_while_pending_events_buffer_pre_layout_answers_nothing_and_retries_resolve() {
+        let (mut w, d) = ruled_on_s1();
+        w.aero.fail_templates = true;
+        w.aero.add_window("T", 501, KITTY, "", false);
+        restart_as_s2(&mut w, Some(session("S1", &[400, 105], &[501])));
+        assert!(w.gate.is_pending() && w.gate.retry_at().is_some(), "Unknown: held, retry scheduled");
+        assert!(disk(&d).exclusive_tiling.records.contains_key("T"), "nothing decided yet");
+        w.win(moved(501, "T", None, KITTY));
+        let wins = w.aero.window_details().unwrap();
+        let queries = w.aero.queries;
+        let r = ask(&mut w, Request::PreLayout { windows: wins, moved: vec![501] });
+        assert_eq!((r.json.clone(), w.aero.queries), (json!([]), queries), "V74: empty at once, no probe");
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later()); // retry 1 fails; the pass waits for the gate without a probe of its own
+        assert!(w.gate.is_pending() && w.pending.is_some() && w.aero.log.is_empty(), "deferred: {:?}", w.aero.log);
+        assert!(matches!(w.gate, Gate::Pending { retries: 2, .. }), "one probe per tick: {:?}", w.gate);
+        w.aero.fail_templates = false;
+        w.tick(later()); // retry 2 answers
+        assert!(!w.gate.is_pending());
+        assert_eq!(w.aero.log.iter().filter(|c| **c == Cmd::Float { id: 501 }).count(), 1, "judged once, its buffered event not again: {:?}", w.aero.log);
+        assert!(disk(&d).exclusive_tiling.records.contains_key("T"));
+    }
+
+    #[test]
+    fn v74_retries_are_bounded_then_later_triggers_retry() {
+        let (mut w, _d) = ruled_on_s1();
+        w.aero.fail_templates = true;
+        restart_as_s2(&mut w, None);
+        w.backstop = None;
+        for _ in 0..3 {
+            assert!(w.gate.retry_at().is_some());
+            w.tick(later());
+        }
+        assert!(w.gate.is_pending() && w.gate.retry_at().is_none(), "1s, 2s, 5s, then no timer");
+        w.aero.fail_templates = false;
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(!w.gate.is_pending(), "the pass retried the probe");
+    }
+
+    #[test]
+    fn v74_no_retry_timer_while_aerospace_is_down() {
+        let (mut w, _d) = ruled_on_s1();
+        w.aero.fail_templates = true;
+        restart_as_s2(&mut w, None);
+        assert!(w.gate.retry_at().is_some());
+        w.handle(Msg::AeroSocket(false));
+        w.tick(later());
+        assert!(w.gate.is_pending() && w.gate.retry_at().is_none(), "a past-due retry would spin the run loop");
+        w.aero.fail_templates = false;
+        w.handle(Msg::AeroSocket(true));
+        assert!(!w.gate.is_pending(), "its return re-enters and resolves");
+    }
+
+    #[test]
+    fn v74_a_line_from_the_previous_run_s_child_is_discarded() {
+        let (mut w, _d) = ruled_on_s1();
+        let old = w.sub_gen;
+        restart_as_s2(&mut w, Some(session("S1", &[400, 105], &[])));
+        assert!(w.sub_gen > old && w.aero.live_subs() == 1, "the old child retired, one new child");
+        w.aero.add_window("T", 503, "com.apple.Safari", "", false);
+        w.handle(Msg::Window { child: old, ev: moved(503, "T", None, "com.apple.Safari") });
+        assert!(w.aero.log.is_empty(), "stale: {:?}", w.aero.log);
+        w.win(moved(503, "T", None, "com.apple.Safari"));
+        assert_eq!(w.aero.log, [Cmd::Float { id: 503 }]);
+    }
+
+    #[test]
+    fn v74_daemon_startup_keeps_records_for_the_same_run_and_judges_another() {
+        let (w, d) = ruled_on_s1();
+        let fake = w.aero.inner;
+        let mut same = Worker::new(fake, all_screens(), d.path().join("cfg.toml"), d.path().join("state.json"), true, false);
+        same.set_sender(mpsc::channel().0);
+        same.handle(Msg::Trigger(Trigger::Startup));
+        assert!(!same.gate.is_pending() && disk(&d).exclusive_tiling.records.contains_key("T"), "daemon-only restart");
+        let mut fake = same.aero.inner;
+        fake.native.as_mut().unwrap().instance = "S2".into(); // AeroSpace restarted while the daemon was down
+        let mut other = Worker::new(fake, all_screens(), d.path().join("cfg.toml"), d.path().join("state.json"), true, false);
+        other.set_sender(mpsc::channel().0);
+        other.handle(Msg::Trigger(Trigger::Startup));
+        assert!(disk(&d).exclusive_tiling.records.is_empty(), "no session: fallback");
+        assert_eq!(disk(&d).server_provenance.map(|p| p.server_instance), Some("S2".into()));
+    }
+
+    #[test]
+    fn v74_a_pass_that_meets_another_run_judges_it_as_a_restart() {
+        let (mut w, d) = ruled_on_s1();
+        w.aero.native.as_mut().unwrap().instance = "S2".into(); // no socket edge reported
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert_eq!(disk(&d).server_provenance.map(|p| p.server_instance), Some("S2".into()));
+        assert!(!w.gate.is_pending());
+        assert!(disk(&d).exclusive_tiling.records.is_empty() && floated(&w, "T").is_empty(), "no session: voided after that pass");
+        w.handle(Msg::Trigger(Trigger::Display));
+        w.tick(later());
+        assert!(disk(&d).exclusive_tiling.records.contains_key("T"), "the next pass converges T as a first run");
+    }
+
+    #[test]
+    fn v74_dry_run_peeks_at_the_resolution_without_consuming_the_gate() {
+        let (mut w, d) = ruled_on_s1();
+        w.aero.fail_templates = true;
+        w.aero.set_floating(105, false);
+        restart_as_s2(&mut w, None);
+        w.aero.fail_templates = false;
+        let dry = ask(&mut w, Request::Reconcile { dry_run: true, config: None });
+        assert!(dry.text.contains("105"), "the fallback would re-converge 105: {}", dry.text);
+        assert!(w.gate.is_pending(), "a peek");
+        assert!(w.persisted.exclusive_tiling.records.contains_key("T") && disk(&d).exclusive_tiling.records.contains_key("T"));
+        assert!(w.aero.log.is_empty());
+    }
+
+    #[test]
+    fn v74_observe_resolves_in_memory_and_leaves_state_json_alone() {
+        let (w, d) = ruled_on_s1();
+        let before = disk(&d);
+        let mut fake = w.aero.inner;
+        fake.log.clear();
+        let mut o = Worker::new(fake, all_screens(), d.path().join("cfg.toml"), d.path().join("state.json"), true, true);
+        o.set_sender(mpsc::channel().0);
+        o.handle(Msg::Trigger(Trigger::Startup));
+        o.pending = None;
+        restart_as_s2(&mut o, None);
+        assert!(o.persisted.exclusive_tiling.records.is_empty(), "in-process fallback");
+        assert_eq!(o.persisted.server_provenance.as_ref().map(|p| p.server_instance.as_str()), Some("S2"));
+        assert_eq!(disk(&d), before, "V15, V49: observe writes no record and no provenance");
+    }
+
+    #[test]
+    fn v74_state_json_without_server_provenance_loads() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state.json");
+        std::fs::write(&p, r#"{"pins":[],"lock":null}"#).unwrap();
+        assert_eq!(Persisted::load(&p).server_provenance, None);
     }
 }

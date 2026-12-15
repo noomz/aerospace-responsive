@@ -13,6 +13,7 @@ pub mod native;
 pub mod pass;
 pub mod paths;
 pub mod render;
+pub mod restart;
 pub mod restore;
 pub mod rules;
 pub mod state;
