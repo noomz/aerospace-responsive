@@ -74,6 +74,11 @@ pub struct TilingMemory {
     /// The last converged effective rule by workspace, updated only when its converge completes.
     #[serde(default)]
     pub records: BTreeMap<String, RuleRecord>,
+    /// V85: rule floats carried by workspace and app across a fallback after a restored session.
+    /// AeroSpace kept those floats but their ids are not trusted, so the workspace's next first-run
+    /// converge adopts floating windows of those apps up to the count, then drops the carry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub carried_floats: BTreeMap<String, BTreeMap<String, u32>>,
 }
 
 /// Keyed (window id, bundle id): a `CGWindowID` is recycled after close, the bundle id tells

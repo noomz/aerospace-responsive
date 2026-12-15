@@ -50,8 +50,9 @@ pub enum Verdict {
     DaemonOnly,
     /// The new run restored the saved run's session with the same window ids.
     Restored { restored: BTreeSet<u32>, unmatched: Vec<u32>, provenance: ServerProvenance },
-    /// Window ids are void: V51 + V67.
-    Fallback { provenance: Option<ServerProvenance>, why: String },
+    /// Window ids are void: V51 + V67. `restored`: AeroSpace still restored its session, so its rule
+    /// floats are still floating and carry over by app (V85).
+    Fallback { provenance: Option<ServerProvenance>, why: String, restored: bool },
 }
 
 pub fn provenance_of(l: &Listing) -> ServerProvenance {
@@ -66,7 +67,7 @@ fn ids(v: &[u64]) -> BTreeSet<u32> {
 pub fn verdict(saved: Option<&ServerProvenance>, probe: &Probe) -> Verdict {
     let l = match probe {
         Probe::Unknown(e) => return Verdict::Wait(e.clone()),
-        Probe::Absent => return Verdict::Fallback { provenance: None, why: "stock AeroSpace restores no session".into() },
+        Probe::Absent => return Verdict::Fallback { provenance: None, why: "stock AeroSpace restores no session".into(), restored: false },
         Probe::Present(l) => l,
     };
     let saved = saved.map(|s| s.server_instance.as_str());
@@ -83,7 +84,8 @@ pub fn verdict(saved: Option<&ServerProvenance>, probe: &Probe) -> Verdict {
             return Verdict::Restored { restored: ids(&s.restored_window_ids), unmatched: ids(&s.unmatched_window_ids).into_iter().collect(), provenance: provenance_of(l) };
         }
     };
-    Verdict::Fallback { provenance: Some(provenance_of(l)), why: why.into() }
+    let restored = l.session.as_ref().is_some_and(|s| s.restored);
+    Verdict::Fallback { provenance: Some(provenance_of(l)), why: why.into(), restored }
 }
 
 /// The record changes a verdict makes, and nothing else (no command, no save): the worker and
@@ -100,13 +102,24 @@ pub fn apply(v: &Verdict, p: &mut Persisted) {
             }
             floated.retain(|_, set| !set.is_empty());
         }
-        Verdict::Fallback { provenance, .. } => {
+        Verdict::Fallback { provenance, restored, .. } => {
             if let Some(prov) = provenance {
                 p.server_provenance = Some(prov.clone());
             }
             p.template_records.clear();
             p.exclusive_tiling.records.clear();
-            p.exclusive_tiling.rule_floated.clear();
+            let tiling = &mut p.exclusive_tiling;
+            if *restored {
+                for (ws, set) in std::mem::take(&mut tiling.rule_floated) {
+                    let carry = tiling.carried_floats.entry(ws).or_default();
+                    for f in set {
+                        *carry.entry(f.app).or_default() += 1;
+                    }
+                }
+            } else {
+                tiling.rule_floated.clear();
+                tiling.carried_floats.clear();
+            }
         }
     }
 }
@@ -193,8 +206,28 @@ mod tests {
         apply(&Verdict::Wait("x".into()), &mut p);
         apply(&Verdict::DaemonOnly, &mut p);
         assert_eq!(p, records());
-        apply(&Verdict::Fallback { provenance: None, why: String::new() }, &mut p);
+        apply(&Verdict::Fallback { provenance: None, why: String::new(), restored: false }, &mut p);
         assert!(p.template_records.is_empty() && p.exclusive_tiling.records.is_empty() && p.exclusive_tiling.rule_floated.is_empty());
         assert_eq!(p.server_provenance, Some(saved("S1")), "Absent names no new run");
+    }
+
+    #[test]
+    fn v85_fallback_flags_a_restored_session_and_apply_carries_floats_by_app() {
+        use std::collections::BTreeMap;
+        let s1 = saved("S1");
+        let flag = |p: Probe| matches!(verdict(Some(&s1), &p), Verdict::Fallback { restored: true, .. });
+        assert!(flag(present("S2", Some(session(Some("S1"), true, false)))), "unstable ids");
+        assert!(flag(present("S2", Some(session(Some("S0"), true, true)))), "another source");
+        assert!(!flag(present("S2", Some(session(None, false, true)))), "not restored");
+        assert!(!flag(present("S2", None)), "no session");
+        assert!(!flag(Probe::Absent), "stock AeroSpace");
+        let mut p = records();
+        p.exclusive_tiling.carried_floats.insert("T".into(), BTreeMap::from([("a".to_string(), 1)]));
+        apply(&Verdict::Fallback { provenance: None, why: String::new(), restored: true }, &mut p);
+        assert!(p.exclusive_tiling.rule_floated.is_empty() && p.exclusive_tiling.records.is_empty());
+        assert_eq!(p.exclusive_tiling.carried_floats["T"], BTreeMap::from([("a".to_string(), 2), ("b".to_string(), 1)]), "merged with the unused carry");
+        assert_eq!(p.exclusive_tiling.carried_floats["C"], BTreeMap::from([("c".to_string(), 1)]));
+        apply(&Verdict::Fallback { provenance: None, why: String::new(), restored: false }, &mut p);
+        assert!(p.exclusive_tiling.carried_floats.is_empty(), "plain V67: AeroSpace re-tiled every float");
     }
 }

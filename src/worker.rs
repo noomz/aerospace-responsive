@@ -3562,6 +3562,21 @@ mod tests {
     }
 
     #[test]
+    fn v85_a_restored_session_fallback_carries_rule_floats_by_app_not_your_floats() {
+        let (mut w, d) = ruled_on_s1();
+        assert_eq!(floated(&w, "T"), [105]);
+        w.aero.add_window("T", 600, "com.apple.Preview", "", true); // your float
+        // Native tabs: ids not trusted, but Layer 1 restored the tree, so 105 is still floating (unlike V67).
+        restart_as_s2(&mut w, Some(crate::native::SessionInfo { window_ids_stable: false, ..session("S1", &[400, 105, 600], &[]) }));
+        assert!(floated(&w, "T").is_empty() && !disk(&d).exclusive_tiling.carried_floats.is_empty(), "fallback: carried, not floated");
+        w.tick(later());
+        assert!(!w.aero.log.iter().any(|c| matches!(c, Cmd::Float { .. } | Cmd::Tile { .. })), "adoption sends nothing: {:?}", w.aero.log);
+        assert_eq!(floated(&w, "T"), [105], "carried by app; your Preview 600 stays yours");
+        let saved = disk(&d);
+        assert!(saved.exclusive_tiling.carried_floats.is_empty() && saved.exclusive_tiling.records.contains_key("T"));
+    }
+
+    #[test]
     fn v74_while_pending_events_buffer_pre_layout_answers_nothing_and_retries_resolve() {
         let (mut w, d) = ruled_on_s1();
         w.aero.fail_templates = true;

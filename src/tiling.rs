@@ -299,6 +299,19 @@ pub fn plan_converge(rules: &[Rule], mem: &TilingMemory, windows: &[WinInfo]) ->
                         plan.floated_after.insert(Floated { window_id: w.id, app: w.app.clone() });
                     }
                 }
+                // V85: after a fallback that AeroSpace restored, its rule floats are still floating under
+                // untrusted ids: adopt floats of the carried apps, lowest id first, without a command or a slot.
+                if let (Reason::FirstRun, Some(carry)) = (&plan.reason, mem.carried_floats.get(ws)) {
+                    let mut left = carry.clone();
+                    let mut floats: Vec<&WinInfo> = windows.iter().filter(|w| &w.workspace == ws && w.floating() && !was_floated(w)).collect();
+                    floats.sort_by_key(|w| w.id);
+                    for w in floats {
+                        if let Some(n) = left.get_mut(&w.app).filter(|n| **n > 0) {
+                            *n -= 1;
+                            plan.floated_after.insert(Floated { window_id: w.id, app: w.app.clone() });
+                        }
+                    }
+                }
             }
         }
         out.push(plan);
@@ -329,6 +342,7 @@ pub fn commit(mem: &mut TilingMemory, plan: &Plan) {
         mem.remove(f.window_id);
     }
     mem.rule_floated.remove(&plan.workspace);
+    mem.carried_floats.remove(&plan.workspace);
     if !plan.floated_after.is_empty() {
         mem.rule_floated.insert(plan.workspace.clone(), plan.floated_after.clone());
     }
@@ -762,5 +776,34 @@ tiling-allowlist = [
         let dialog = win(4, "T", "com.apple.Safari", "", "floating");
         assert!(pre_layout(std::slice::from_ref(&r), &mut mem, &mut BTreeMap::new(), std::slice::from_ref(&dialog), &[4]).is_empty());
         assert!(mem.rule_floated.is_empty());
+    }
+
+    #[test]
+    fn v85_first_run_adopts_carried_floats_by_app_only() {
+        let r = kitty_rule();
+        let mut mem = TilingMemory::default();
+        mem.carried_floats.insert("T".into(), std::collections::BTreeMap::from([("com.apple.Finder".to_string(), 1)]));
+        let ws = [
+            win(30, "T", KITTY, "a", "h_tiles"),
+            win(23, "T", "com.apple.Finder", "", "floating"),
+            win(22, "T", "com.apple.Finder", "", "floating"),
+            win(60, "T", "com.apple.Preview", "x.pdf", "floating"),
+            win(70, "T", KITTY, "b", "floating"),
+        ];
+        let p = &plan_converge(std::slice::from_ref(&r), &mem, &ws)[0];
+        assert_eq!(p.reason, Reason::FirstRun);
+        assert!(p.steps.is_empty(), "adoption sends nothing; kitty 30 keeps its slot: {:?}", p.steps);
+        let ids: Vec<u32> = p.floated_after.iter().map(|f| f.window_id).collect();
+        assert_eq!(ids, [22], "count 1, lowest id; your Preview and kitty floats stay yours");
+        let mut after = mem.clone();
+        commit(&mut after, p);
+        assert!(after.carried_floats.is_empty(), "the carry is used once");
+        assert_eq!(after.rule_floated["T"].iter().map(|f| f.window_id).collect::<Vec<_>>(), [22]);
+        // A rule-edit converge never adopts, even with a carry left over.
+        let mut edited = mem.clone();
+        edited.records.insert("T".into(), RuleRecord { else_action: Default::default(), tiling_allowlist: vec![] });
+        for p in plan_converge(std::slice::from_ref(&r), &edited, &ws) {
+            assert!(p.floated_after.iter().all(|f| f.window_id != 22 && f.window_id != 23), "{:?}", p.floated_after);
+        }
     }
 }
