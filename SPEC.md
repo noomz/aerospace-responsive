@@ -643,7 +643,7 @@ T54|.|acceptance: fork build in VM mac_jr: third arrival on `C` = 1 layout pass,
 
 Drafted 2026-12-14 for `noomz/aerospace-responsive#19` (Layer 1: same-session AeroSpace restart persistence) and `noomz/AeroSpace#10` (Layer 2: cross-reboot and app-relaunch placement memory). Reviewed by codex (`gpt-6.3-astra`) 2026-12-14 (R1–R29 incorporated below). Ids continue the specs above (last used C31, V67, T55, B12).
 Two repos: fork = `~/Projects/Opensources/AeroSpace` target branch `local-use` (Swift; decoupled from experimental `bench/signpost-instrumentation` / `d64b45a3`). daemon = this repo (Rust). Live AeroSpace config = `~/.config/aerospace/aerospace.toml`.
-Deferred open rows from earlier sections: `T52` (targets fork branch `trial/native-templates`) and `T54` (mac_jr VM gate) stay outside this `Order` line (R27).
+Deferred open rows: `T52` (targets fork branch `trial/native-templates`), `T54` (mac_jr VM gate) (R27), and Layer 2 rows `T66–T70, T74` (deferred to `noomz/AeroSpace#10` after `T65` missed the ≥80% gate, B15) stay outside this `Order` line.
 
 ## §G goal
 
@@ -768,7 +768,7 @@ Keep every window's workspace, monitor, float state, geometry, and tiling tree i
 
 ## §T tasks
 
-Order (restart-persistence-and-placement-memory): T56, T57, T58, T59, T60, T61, T62, T63, T64, T65, T66, T67, T68, T69, T70, T71, T72, T73, T74, T75
+Order (restart-persistence-and-placement-memory): T56, T57, T58, T59, T60, T61, T62, T63, T64, T65, T71, T72, T73, T75
 
 id|status|task|cites
 -|-|-|-
@@ -781,17 +781,17 @@ T61|x|fork: `SnapshotCheckpointer` (commit-point trigger, monotonic `checkpointG
 T62|x|fork: immutable `session` provenance object on `list-workspace-templates --json` (`restored`, `source-instance`, `checkpoint-generation`, `window-ids-stable`, `restored-window-ids`, `unmatched-window-ids`) using startup-latched `experimentalNativeTabs` + tests (`swift test --filter WorkspaceTemplateCommandTest`)|I.rst.probe,V70,V74,C39
 T63|x|daemon: `native::Listing.session` (`serde(default)`), `state.json` `server_provenance`, `RestartGate` state machine (server-gen tagging, event buffering, `pre-layout` empty while pending, bounded `Unknown` retry, observe/dry-run safety, provenance check, unmatched startup arrival judging, V51/V67 fallback) + worker/pass tests (`cargo test`)|I.rst.probe,V74,V82,C39
 T64|x|config: remove legacy `aerospace-top-gap.sh` from `~/.config/aerospace/aerospace.toml` `after-startup-command` and verify clean `outer.top` baseline on restart|V75,C32
-T65|.|fork: Layer 2 prototype (`script/prototype-placement-recall.py`) measuring labeled multi-window + single-window recall rate for batch 8 px frame + order matching (blocking gate ≥ 80%; record in `.scratch/placement-recall/RESULT.md`)|I.mem.proto,V80
+T65|x|fork: Layer 2 prototype (`script/prototype-placement-recall.py`) measuring labeled multi-window + single-window recall rate for batch 8 px frame + order matching (blocking gate ≥ 80%; record in `.scratch/placement-recall/RESULT.md`)|I.mem.proto,V80
 T66|.|fork: `remember-window-placements = false` config option in `Config.swift` + `parseConfig.swift` + `docs/guide.adoc` (+ `./generate.sh` if generated) + config parse & reload tests (`swift test --filter PlacementConfigTest`)|I.mem.cfg,V76
 T67|.|fork: `PlacementMemory` `Codable` store (`~/Library/Application Support/AeroSpace/window-placements.json`, 32-window/128-app LRU, atomic write) + injectable-clock 10 s settled state machine with shrink/empty/timeout/lock guards + tests (`swift test --filter PlacementMemoryStoreTest`)|I.mem.store,V77,V78,C35,C37,C38
 T68|.|fork: Layer 2 recorder wiring (`refresh` / session hooks, `didTerminateApplicationNotification` per-PID tracking, config reload `true → false` timer cancellation) + tests (`swift test --filter PlacementRecorderTest`)|V76,V78,V79,C37
 T69|.|fork: Layer 2 batch frame-then-order matcher (`PlacementRecallEngine`, 8 px pass 1 + Manhattan tie-break + order pass 2, Layer 1 slot reservation, 60 s startup / 30 s relaunch PID gates) + tests (`swift test --filter PlacementRecallTest`)|V79,V80,C33
 T70|.|fork: `CallbackIntent` tracking in `onWindowDetected` + shared `applyPlacementMemoryIfEligible` hook inside `withRulesPending` (both `MacWindow.getOrRegister` and `validateStillPopups`) with focus preservation + tests (`swift test --filter PlacementIntentTest`)|V81,C33
-T71|.|fork: full debug test suite (`./build-debug.sh -Xswiftc -warnings-as-errors && ./swift-test.sh`) + release build & install (`aerospace-release-install`)|C40,T56-T62,T66-T70
+T71|.|fork: full debug test suite (`./build-debug.sh -Xswiftc -warnings-as-errors && ./swift-test.sh`) + release build & install (`aerospace-release-install`)|C40,T56-T62
 T72|.|daemon: full test & clippy gate (`cargo test && cargo clippy --all-targets`) + install updated daemon binary|C40,T63
 T73|.|acceptance: Layer 1 live matrix against installed revisions (rerun both full suites; MenuBar quit, `osascript quit`, `SIGTERM`, `SIGKILL` after checkpoint, simulated `dieT`, lock/unlock, partial restore + window opened while down on `T`, changed monitor topology, stock/older fork fallback, `experimental-native-tabs` toggle; verify zero fullscreen blowup, `Chrome 267858` & unruled `T` apps & `C`/`S` manual splits survive, `rule_floated` intact, 0 `gaps-writer` warnings)|V68-V75,C40,T56-T64,T71,T72
 T74|.|acceptance: Layer 2 live check in `aero-probe` VM (multi-window + single-window apps across 3 workspaces, quit+relaunch within 30 s, slow quit > 10 s shrink guard, foreground relaunch targeting hidden workspace without focus jump, reboot with 60 s startup recall)|V76-V81,T65-T71
-T75|.|docs & cleanup: record acceptance evidence in `.scratch/restart-persistence/RESULT.md`, close/comment on `noomz/aerospace-responsive#19` and `noomz/AeroSpace#10`, verify clean git status in both repos|C32,T73,T74
+T75|.|docs & cleanup: record acceptance evidence in `.scratch/restart-persistence/RESULT.md`, close/comment on `noomz/aerospace-responsive#19` and `noomz/AeroSpace#10`, verify clean git status in both repos|C32,T73,B15
 
 ## §B bugs
 
@@ -799,3 +799,4 @@ id|date|cause|fix
 -|-|-|-
 B13|2026-12-14|AeroSpace restart scrambled windows (some fullscreen, some messy tiling): `beforeTermination` ran legacy fullscreen-resize loop omitting `monitorVisibleRect.topLeftCorner`, release builds ignored `SIGTERM`/`osascript quit`, startup drew un-reconciled tree before daemon ran (4–7 s), `aerospace-top-gap.sh` clashed with `[gaps]`|V68,V69,V71,V74,V75
 B14|2026-12-15|V74 saved `server_provenance` only at gate resolution or when one already existed: daemon installed w/o provenance → first AeroSpace restart compares `source-instance` vs none → fallback drops `rule_floated` (would fail T73)|V82
+B15|2026-12-15|T65 prototype missed ≥80% bar (18/36 = 50.0%; multi-window 9/27 = 33.3%): AppKit `NSPersistentUIManager` (TextEdit/Preview/Terminal) ignores `AXUIElement` frame writes (Pass 1 = 0/21) and restores newly created windows in reversed `CGWindowID` order (Pass 2 = 3/21); Safari + single-window autosave apps hit 15/15 (Pass 1 14/14 at 0 px); baseline `refresh()` does 0 frame/title reads and lacks true per-app registration batching|Layer 2 (T66-T70, T74) deferred to #10; future V80 prototype must test daily drivers (Chrome/kitty/VS Code) at 0 ms creation + evaluate Pass 0 salted `AXDocument`/unique-title hash
