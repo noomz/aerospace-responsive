@@ -14,6 +14,10 @@ reconfiguration — no polling — and every command is a client of that one dae
   of the noomz/AeroSpace fork. Restart AeroSpace after installing it (client and server must match).
   On stock AeroSpace the exclusive-tiling rule is inert, a template rebuilds only on a pass or
   `arrange`, and `status` warns; nothing else changes.
+- To keep exclusive-tiling and template records across an AeroSpace restart: an AeroSpace that saves and
+  restores its session, from the [`local-use`](https://github.com/noomz/AeroSpace/tree/local-use) branch
+  of the same fork. Without it every AeroSpace restart is handled as a fresh start (see
+  [AeroSpace restarts](#aerospace-restarts)).
 
 ## Install
 
@@ -152,7 +156,8 @@ What the rule does:
   floats — a window it floated re-tiles when it leaves for a workspace where it may tile.
 - On the first run, and whenever a workspace's rule changes (including by a profile switch), it
   **converges** that workspace once: every window judged as an arrival, the lowest window id keeping a
-  limited slot. Removing a rule re-tiles the windows it floated. A plain restart converges nothing.
+  limited slot. Removing a rule re-tiles the windows it floated. A daemon restart converges nothing; for an
+  AeroSpace restart see [AeroSpace restarts](#aerospace-restarts).
 - Blocks cascade per workspace and per field, last block wins: top-level `[[exclusive-tiling]]` in file
   order, then the active profile's `[[profile.exclusive-tiling]]`. `tiling-allowlist` is replaced
   whole, never merged. Every workspace with a rule needs a `tiling-allowlist` (top-level alone and under
@@ -235,7 +240,8 @@ window id, so focus does not move and a hidden workspace is rebuilt the same way
 - When a tiled window arrives on the workspace (needs the fork events, see Requirements). A burst of
   arrivals causes one rebuild.
 - On `aerospace-responsive arrange [ws]`, always (default: the focused workspace).
-- After AeroSpace restarts (its window ids restart). A daemon restart alone rebuilds nothing.
+- After AeroSpace restarts without restoring its session (see [AeroSpace restarts](#aerospace-restarts)).
+  A daemon restart alone rebuilds nothing.
 
 Between triggers your hand-made changes stay; a trigger overwrites them. A hand change that regroups
 windows is undone at the next pass; reordering windows inside one container is not seen and stays.
@@ -315,6 +321,25 @@ right after unlock, is logged and tried again at the next trigger.
 template: `owned (generation 3)`, `not exported: title slot`, `not exported: when external`,
 `not owned: <why>`, `absent` or `unknown`. `reconcile --dry-run` lists the pushes and shows an
 owned rebuild as one `--apply`. `daemon --observe` pushes and applies nothing.
+
+### AeroSpace restarts
+
+Stock AeroSpace keeps nothing across its own restart: every window comes back tiled and window ids
+may not mean what they did. The daemon asks AeroSpace what happened and takes one of two paths.
+
+- **Session restored.** An AeroSpace that saves and restores its session (see Requirements) reports
+  it on `list-workspace-templates --json`. When the restored session comes from the AeroSpace run
+  the daemon last saw and window ids are stable, the daemon keeps its exclusive-tiling and template
+  records and its memory of the windows it floated. Nothing converges and no template is rebuilt.
+  Only windows AeroSpace could not match, such as one opened while it was down, are judged as arrivals.
+- **Anything else.** Stock AeroSpace, an older fork build, a reboot or new login, a restart with
+  `experimental-native-tabs` on before or after it, or a session from a run the daemon never saw. The
+  daemon drops those records, and the next pass converges each ruled workspace as a first run and
+  rebuilds each template. If AeroSpace did bring its floats back, the daemon takes back as many
+  floating windows per workspace and app as the rule had floated; floats you made stay yours.
+
+Until the daemon has its answer, arrivals are held and judged afterwards in order. A daemon restart
+with AeroSpace still running changes nothing.
 
 ## Rollback
 
