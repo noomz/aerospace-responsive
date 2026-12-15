@@ -135,6 +135,26 @@ pub struct Payload {
 pub struct Listing {
     pub server_instance: String,
     pub workspaces: Vec<Stored>,
+    /// I.rst.probe: how this server run started. Absent on stock-adjacent and older fork builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionInfo>,
+}
+
+/// I.rst.probe `session`: latched once AeroSpace is ready, so every probe of one server run
+/// answers the same. Ids parse as `u64` so one odd id cannot make the whole probe Unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct SessionInfo {
+    pub restored: bool,
+    #[serde(default)]
+    pub source_instance: Option<String>,
+    #[serde(default)]
+    pub checkpoint_generation: Option<u64>,
+    pub window_ids_stable: bool,
+    #[serde(default)]
+    pub restored_window_ids: Vec<u64>,
+    #[serde(default)]
+    pub unmatched_window_ids: Vec<u64>,
 }
 
 /// One workspace AeroSpace holds, or held, a template for. A clear keeps the entry and its
@@ -780,8 +800,23 @@ mod tests {
         assert_eq!(export(&deep(33)).map_err(|e| e.to_string()), Err("deeper than 32 levels".into()));
         let e = export(&deep(32)).expect("32 levels export");
         let stored = Stored { workspace: "C".into(), generation: 0, monitor: Some(e.monitor), root: Some(e.root), last_result: None };
-        let wire = serde_json::to_vec(&Listing { server_instance: "S1".into(), workspaces: vec![stored] }).unwrap();
+        let wire = serde_json::to_vec(&Listing { server_instance: "S1".into(), workspaces: vec![stored], session: None }).unwrap();
         assert!(matches!(classify(true, &wire, ""), Probe::Present(_)), "serde_json's recursion limit must not make the probe Unknown");
+    }
+
+    #[test]
+    fn i_rst_probe_session_parses_and_its_absence_is_none() {
+        let old = br#"{"server-instance":"S1","workspaces":[]}"#;
+        let Probe::Present(l) = classify(true, old, "") else { panic!("an older fork build") };
+        assert_eq!(l.session, None);
+        let new = br#"{"server-instance":"S2","workspaces":[],"session":{"restored":true,"source-instance":"S1","checkpoint-generation":42,"window-ids-stable":true,"restored-window-ids":[272991,267945],"unmatched-window-ids":[275001]}}"#;
+        let Probe::Present(l) = classify(true, new, "") else { panic!("a restoring fork build") };
+        let s = l.session.expect("session");
+        assert_eq!((s.restored, s.source_instance.as_deref(), s.checkpoint_generation, s.window_ids_stable), (true, Some("S1"), Some(42), true));
+        assert_eq!((s.restored_window_ids, s.unmatched_window_ids), (vec![272991, 267945], vec![275001]));
+        let fresh = br#"{"server-instance":"S3","workspaces":[],"session":{"restored":false,"source-instance":null,"checkpoint-generation":null,"window-ids-stable":true,"restored-window-ids":[],"unmatched-window-ids":[]}}"#;
+        let Probe::Present(l) = classify(true, fresh, "") else { panic!("a fresh fork start") };
+        assert_eq!(l.session.map(|s| (s.restored, s.source_instance)), Some((false, None)));
     }
 
     fn listing(entries: &[(&str, u64, Option<&Exported>)]) -> Listing {
@@ -798,6 +833,7 @@ mod tests {
         Listing {
             server_instance: "S1".into(),
             workspaces,
+            session: None,
         }
     }
 
@@ -887,6 +923,7 @@ mod tests {
         let fresh = Listing {
             server_instance: "S2".into(),
             workspaces: vec![],
+            session: None,
         };
         let p = &plan_sync(&want, &fresh).pushes[0];
         assert_eq!(

@@ -34,6 +34,18 @@ pub struct Persisted {
     /// Workspace-template records by workspace (V41): what the last completed rebuild built.
     #[serde(default)]
     pub template_records: TemplateRecords,
+    /// V74, V82: the AeroSpace server run these records belong to. A restart is judged against it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_provenance: Option<ServerProvenance>,
+}
+
+/// I.rst.probe: the server run whose window ids the records hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerProvenance {
+    pub server_instance: String,
+    /// The checkpoint that server run restored from, when it restored one.
+    #[serde(default)]
+    pub checkpoint_generation: Option<u64>,
 }
 
 pub type TemplateRecords = BTreeMap<String, TemplateRecord>;

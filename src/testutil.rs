@@ -349,6 +349,8 @@ impl FakeSplit {
 pub struct FakeNative {
     pub instance: String,
     pub store: std::collections::BTreeMap<String, FakeTemplate>,
+    /// I.rst.probe: how this server run started (`None` = an older fork build).
+    pub session: Option<crate::native::SessionInfo>,
 }
 
 /// `WorkspaceTemplateEntry`: `template: None` after a clear, which keeps the generation.
@@ -445,7 +447,7 @@ impl FakeAero {
 
     /// A fork AeroSpace with an empty template store, server run `instance`.
     pub fn with_native(mut self, instance: &str) -> Self {
-        self.native = Some(FakeNative { instance: instance.into(), store: Default::default() });
+        self.native = Some(FakeNative { instance: instance.into(), ..Default::default() });
         self
     }
 
@@ -757,7 +759,7 @@ impl Aero for FakeAero {
                 last_result: None,
             })
             .collect();
-        Probe::Present(Listing { server_instance: native.instance.clone(), workspaces })
+        Probe::Present(Listing { server_instance: native.instance.clone(), workspaces, session: native.session.clone() })
     }
 
     /// Every command is followed by a layout, and a layout projects templates first.
