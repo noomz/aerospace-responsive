@@ -356,8 +356,9 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
             crate::log!("pass skipped: AeroSpace is not running");
             return reply_all(p.waiters, Response::err("AeroSpace is not running"));
         }
-        // V74: no pass converges against records a restart may have voided.
-        if !self.resolve_gate() {
+        // V74: no pass converges against records a restart may have voided. A scheduled retry
+        // probes for it; only once those are spent does the pass probe itself.
+        if self.gate.retry_at().is_some() || !self.resolve_gate() {
             return match self.gate.retry_at() {
                 Some(due) => {
                     crate::log!("pass ({:?}) deferred: AeroSpace restarted and its session is not known yet", p.trigger);
@@ -851,6 +852,11 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
             return true;
         }
         if !self.aero_up {
+            // No timer while it is down, or a past-due retry would spin the loop: its socket
+            // coming back re-enters the gate fresh.
+            if let Gate::Pending { retry_at, .. } = &mut self.gate {
+                *retry_at = None;
+            }
             return false;
         }
         let v = restart::verdict(self.persisted.server_provenance.as_ref(), &self.aero.templates());
@@ -3569,8 +3575,9 @@ mod tests {
         let r = ask(&mut w, Request::PreLayout { windows: wins, moved: vec![501] });
         assert_eq!((r.json.clone(), w.aero.queries), (json!([]), queries), "V74: empty at once, no probe");
         w.handle(Msg::Trigger(Trigger::Display));
-        w.tick(later()); // retry 1 fails; the pass waits for the gate
+        w.tick(later()); // retry 1 fails; the pass waits for the gate without a probe of its own
         assert!(w.gate.is_pending() && w.pending.is_some() && w.aero.log.is_empty(), "deferred: {:?}", w.aero.log);
+        assert!(matches!(w.gate, Gate::Pending { retries: 2, .. }), "one probe per tick: {:?}", w.gate);
         w.aero.fail_templates = false;
         w.tick(later()); // retry 2 answers
         assert!(!w.gate.is_pending());
@@ -3593,6 +3600,20 @@ mod tests {
         w.handle(Msg::Trigger(Trigger::Display));
         w.tick(later());
         assert!(!w.gate.is_pending(), "the pass retried the probe");
+    }
+
+    #[test]
+    fn v74_no_retry_timer_while_aerospace_is_down() {
+        let (mut w, _d) = ruled_on_s1();
+        w.aero.fail_templates = true;
+        restart_as_s2(&mut w, None);
+        assert!(w.gate.retry_at().is_some());
+        w.handle(Msg::AeroSocket(false));
+        w.tick(later());
+        assert!(w.gate.is_pending() && w.gate.retry_at().is_none(), "a past-due retry would spin the run loop");
+        w.aero.fail_templates = false;
+        w.handle(Msg::AeroSocket(true));
+        assert!(!w.gate.is_pending(), "its return re-enters and resolves");
     }
 
     #[test]
