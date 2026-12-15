@@ -635,9 +635,9 @@ T48|x|aero: `Cmd::PushTemplate` (stdin, bounded), `Cmd::ApplyTemplate`, `Aero::t
 T49|x|core: `native::export` (C29 reasons) + pure `plan_sync` + tests (equal → none, changed → stored + 1, removed / pinned → null, not exported → null if stored, new instance)|V59,C29
 T50|x|pass: sync step, owned set, owned `--apply` in place of the recipe, drift skip, verify-only no-record mismatch, `--apply` failure non-fatal; tests incl. dock → undock → dock = one `--apply` per return, 0 tree commands|V59,V60,V61,V62,V44
 T51|x|worker: drain refreshes owned records with no command; `arrange` → `--apply`; pin syncs; edges reset support; retry once on reject; tripwire at the send sink with id → workspace map; observe; status / explain / dry-run / json; test: third arrival on owned `C` sends 0 commands, tripwire 0; test: `Absent` behaves byte for byte as before|V58,V60,V61,V63,V65,V66,I.nat.cli.status,I.nat.cli.explain,I.nat.cli.dryrun
-T52|.|fork: Swift test runs the same fixture through `project` + `canonical`, sha pin; commit on `trial/native-templates`|V64
+T52|x|fork: Swift test runs the same fixture through `project` + `canonical`, sha pin; commit on `trial/native-templates`|V64
 T53|x|docs: README native-template section (needs the fork build; what moves to AeroSpace; drift off when owned; title / `when` limits); `CONTEXT.md` terms|C28,C29
-T54|.|acceptance: fork build in VM mac_jr: third arrival on `C` = 1 layout pass, 0 daemon commands, tripwire 0; AeroSpace restart re-pushes; pin clears, unpin re-pushes + `--apply`; desk on 4e598fa4: `status` says `native absent`, dry-run unchanged, `cargo test` + clippy green|T47-T53
+T54|x|acceptance: fork build in VM mac_jr: third arrival on `C` = 1 layout pass, 0 daemon commands, tripwire 0; AeroSpace restart re-pushes; pin clears, unpin re-pushes + `--apply`; desk on 4e598fa4: `status` says `native absent`, dry-run unchanged, `cargo test` + clippy green|T47-T53
 
 # SPEC: restart persistence and placement memory
 
