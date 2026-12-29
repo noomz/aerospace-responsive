@@ -57,6 +57,17 @@ pub fn studio(aero_id: u32) -> Display {
     }
 }
 
+/// AeroSpace's display for hidden windows as AppKit reports it: serial 1 is the 1x one,
+/// serial 2 the 2x one.
+pub fn parking(serial: u32) -> Screen {
+    Screen {
+        vendor: 0xA3A0,
+        model: 1,
+        serial,
+        ..screen(100 + serial, &format!("AeroSpace Parking ({serial})"), Rect { x: 4288.0, y: 1439.0, w: 2880.0, h: 1800.0 }, (2880, 1800), 0.0, false, false, 0.0)
+    }
+}
+
 /// portrait (monitor 1, leftmost) | built-in (2) | landscape (3), as attached today.
 pub fn desk3() -> Vec<Display> {
     vec![len_portrait(1), builtin(2), len_landscape(3)]

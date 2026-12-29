@@ -133,8 +133,12 @@ pub fn row<'a>(rows: &'a [WorkspaceRow], ws: &str) -> Option<&'a WorkspaceRow> {
 /// Join AeroSpace monitors to NSScreen-ordered screens (plan P-1). An error here is the
 /// D17 gate saying "AeroSpace and the OS disagree; do not act yet".
 pub fn join(mons: &[AeroMonitor], screens: &[Screen]) -> Result<Vec<Display>, String> {
-    if mons.len() != screens.len() {
-        return Err(format!("AeroSpace sees {} monitors, AppKit {}", mons.len(), screens.len()));
+    // Only the count leaves parking displays out: AeroSpace's index still includes them. A screen
+    // that a monitor names counts whatever its ids are, because AeroSpace leaves out only its own.
+    let listed = |i: usize| mons.iter().any(|m| m.nsscreen == i + 1);
+    let real = screens.iter().enumerate().filter(|(i, s)| listed(*i) || !s.has_parking_ids()).count();
+    if mons.len() != real {
+        return Err(format!("AeroSpace sees {} monitors, AppKit {real}", mons.len()));
     }
     let mut out = Vec::with_capacity(mons.len());
     for m in mons {
@@ -155,7 +159,7 @@ pub fn join(mons: &[AeroMonitor], screens: &[Screen]) -> Result<Vec<Display>, St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::desk3;
+    use crate::testutil::{desk3, parking};
 
     const MONITORS: &str = r#"[
       {"monitor-appkit-nsscreen-screens-id": 3, "monitor-id": 1, "monitor-name": "LEN T23i-10 (2)"},
@@ -224,6 +228,56 @@ mod tests {
         assert!(join(&m, &swapped).is_err());
         let bad = [AeroMonitor { id: 1, name: "X".into(), nsscreen: 0 }];
         assert!(join(&bad, &screens()[..1]).is_err());
+    }
+
+    #[test]
+    fn join_leaves_out_parking_displays_after_the_monitors() {
+        let m: Vec<AeroMonitor> = serde_json::from_str(MONITORS).unwrap();
+        let mut one = screens();
+        one.push(parking(1));
+        assert_eq!(join(&m, &one).unwrap(), desk3());
+        let mut two = one;
+        two.push(parking(2));
+        assert_eq!(join(&m, &two).unwrap(), desk3());
+    }
+
+    #[test]
+    fn join_indexes_past_a_parking_display_before_a_monitor() {
+        // AeroSpace's index counts its parking displays, though it never lists them.
+        let mut m: Vec<AeroMonitor> = serde_json::from_str(MONITORS).unwrap();
+        m.iter_mut().for_each(|m| m.nsscreen += 1);
+        let mut s = screens();
+        s.insert(0, parking(1));
+        assert_eq!(join(&m, &s).unwrap(), desk3());
+    }
+
+    #[test]
+    fn join_never_counts_a_parking_display_as_a_monitor() {
+        // Three monitors against two real screens and a parking display: the raw counts match.
+        let m: Vec<AeroMonitor> = serde_json::from_str(MONITORS).unwrap();
+        let mut s = screens()[..2].to_vec();
+        s.push(parking(1));
+        assert!(join(&m, &s).unwrap_err().contains("NSScreen #3 is \"AeroSpace Parking (1)\""));
+        let mut extra = screens();
+        extra.push(Screen { cg_id: 9, name: "New Monitor".into(), ..screens()[1].clone() });
+        extra.push(parking(1));
+        assert!(join(&m, &extra).unwrap_err().contains("AeroSpace sees 3 monitors, AppKit 4"));
+    }
+
+    #[test]
+    fn join_accepts_a_listed_monitor_that_has_the_parking_ids() {
+        // AeroSpace leaves out only the displays its own server made. It lists any other display
+        // with the same ids, such as the one from its script/bench-window-hiding/vdisplay.m.
+        let mut m: Vec<AeroMonitor> = serde_json::from_str(MONITORS).unwrap();
+        m.push(AeroMonitor { id: 4, name: "Aero Virtual".into(), nsscreen: 4 });
+        let mut s = screens();
+        s.push(Screen { name: "Aero Virtual".into(), ..parking(1) });
+        assert_eq!(join(&m, &s).unwrap()[3].screen, s[3]);
+        s.push(parking(2));
+        assert_eq!(join(&m, &s).unwrap().len(), 4);
+        // Two monitors that name the same screen are still a disagreement.
+        m[3] = m[2].clone();
+        assert!(join(&m, &s).unwrap_err().contains("AeroSpace sees 4 monitors, AppKit 3"));
     }
 
     #[test]

@@ -64,6 +64,15 @@ pub struct Screen {
     pub menu_bar_height: f64,
 }
 
+impl Screen {
+    /// The ids that AeroSpace gives its own displays for hidden windows (`isParkingDisplay` in
+    /// VirtualDisplay.m). They don't prove it: another display can have them, and then
+    /// `list-monitors` includes it.
+    pub fn has_parking_ids(&self) -> bool {
+        self.vendor == 0xA3A0 && self.model == 1
+    }
+}
+
 /// A `Screen` joined to the AeroSpace monitor that shows it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Display {

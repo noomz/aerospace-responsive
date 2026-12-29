@@ -240,6 +240,7 @@ When the tool config has a `[gaps]` block, this tool owns AeroSpace's `gaps.oute
 - V34 Observe. The AeroSpace file is not written and `reload-config` is not run. The would-be line is logged. `save_state` in observe puts exclusive-tiling memory back to what was on disk and writes the rest of `Persisted`, including `gap_written` (B5).
 - V35 Load. `[gaps]` requires `top-default`. `notch-compensation` defaults true. `add-menu-bar-height-when-single-monitor` defaults false. Unknown keys (`notch = 32`) are a load error. `nth` on `[[gaps.top]].monitor` is a load error. The commented example block parses when the `# ` prefixes are stripped.
 - V36 Deadline. Every one-shot `aerospace` call (reads, commands, `reload-config`) goes through `aero::aerospace`, bounded by `CALL_DEADLINE` (5s). Past it the child is killed and reaped, and the call fails like any other read or command error: the gate retries after the debounce, verify and resync log, a pass records the error, the backstop still fires. `subscribe` is not bounded; its exit already respawns (V14). See B6.
+- V86 Parking displays. With `hide-windows-in-virtual-display = true` AeroSpace keeps up to two displays of its own (1x, 2x) that `list-monitors` leaves out and `NSScreen.screens` holds. They have vendor `0xA3A0` ∧ model `1` (AeroSpace's `isParkingDisplay`). A screen with those ids is one iff no monitor names it: AeroSpace leaves out only the displays its own server made and lists any other (`managedScreens`), e.g. its `vdisplay.m` test display. Never by name. `world::join` compares the monitor count with the screens that are not parking displays; ! looks each monitor up in the unfiltered list, because `%{monitor-appkit-nsscreen-screens-id}` counts parking displays too. The menu bar height poll (V24) finds the monitor by `cg_id`, whatever else is attached. See B20.
 
 ## §T tasks
 
@@ -255,6 +256,7 @@ T27|x|README "Top gap and the notch"; example config commented block; version 0.
 T28|x|live check recorded in `8606d4a`: built-in 42 → 10 (42 − 32); docked MateView keeps 42; no-bar default 1 clamps to 0. `e5abd4c`: commented alternative survived two forced writes|V25,V32,C16
 T29|x|optional single-monitor menu bar height; automatic refresh; explain and tests|V24,V33,V35,I.gaps.cfg
 T30|x|`aero::aerospace` deadline + kill; `bounded_output` tests: sleeping child, pipes closed but running, 1 MiB stdout drained|V36
+T80|x|`world::join` leaves parking displays out of the count; menu bar poll finds its monitor by `cg_id`; tests: one after, one before a monitor, two, real mismatch, a listed monitor with the same ids, height change with one attached|V86,V24
 
 ## §B bugs
 
@@ -263,6 +265,7 @@ id|date|cause|fix
 B4|2026-10-30|toml_edit hangs comment lines on the key decor; replacing `outer.top` dropped `#outer.top = [{ monitor.main = 50 }, 10]` from the live config|V32
 B5|2026-10-30|`gap_written` is saved before a successful write, and observe's `save_state` persists it (only exclusive-tiling memory is substituted back). A later live pass then warns `gaps-writer` even though this tool never wrote the file, or the write failed|open
 B6|2026-11-03|AeroSpace restart: resync's `list-windows --all` reached the dying server and was never answered; `Command::output` had no deadline, so the worker blocked and `reconcile` / `status` hung behind it until `launchctl bootout` (issue #1)|V36
+B20|2026-12-29|AeroSpace `hide-windows-in-virtual-display`: `list-monitors` 2, AppKit 3 (`AeroSpace Parking`) → `join` count check failed at every gate → no pass, `monitors` and `reconcile --dry-run` error (issue #22). Same cause: the menu bar poll required exactly one screen|V86
 
 # SPEC: workspace template
 

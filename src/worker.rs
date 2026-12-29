@@ -279,8 +279,7 @@ impl<A: Aero, S: FnMut() -> Vec<Screen>> Worker<A, S> {
             if self.aero_up && let Some([d]) = self.last_ds.as_deref() && d.screen.main {
                 let previous = (d.screen.cg_id, d.screen.menu_bar_height);
                 let screens = (self.screens)();
-                if let [screen] = screens.as_slice()
-                    && screen.cg_id == previous.0
+                if let Some(screen) = screens.iter().find(|s| s.cg_id == previous.0)
                     && screen.menu_bar_height > 0.0
                     && screen.menu_bar_height != previous.1
                 {
@@ -1751,6 +1750,16 @@ mod tests {
 
     #[test]
     fn changed_menu_bar_height_reconciles_and_unchanged_height_stays_quiet() {
+        menu_bar_height_changes(vec![]);
+    }
+
+    #[test]
+    fn a_parking_display_does_not_hide_a_menu_bar_height_change() {
+        menu_bar_height_changes(vec![crate::testutil::parking(2)]);
+    }
+
+    /// One monitor, plus `parking` displays that AeroSpace does not list.
+    fn menu_bar_height_changes(parking: Vec<Screen>) {
         use std::cell::Cell;
         use std::rc::Rc;
         let displays = vec![crate::testutil::builtin(1)];
@@ -1764,7 +1773,7 @@ mod tests {
         w.screens = Box::new(move || {
             let mut s = crate::testutil::builtin(1).screen;
             s.menu_bar_height = read_height.get();
-            vec![s]
+            [vec![s], parking.clone()].concat()
         });
         let aero_cfg = dir.path().join("aerospace.toml");
         std::fs::write(&aero_cfg, "[gaps]\nouter.top = 10\n").unwrap();
